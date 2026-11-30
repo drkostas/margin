@@ -1,0 +1,1 @@
+`margin status` also says how many comments reached each route in the last day, and when the newest one did. Before, it only counted what still waited, so a 0 could mean that nothing had arrived or that everything was handed over.
