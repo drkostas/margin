@@ -179,6 +179,19 @@ class Store:
         return self.db.execute("SELECT * FROM comment WHERE delivered_at IS NULL AND route IS NOT "
                                "NULL ORDER BY received_at").fetchall()
 
+    def delivered_since(self, since: float):
+        """Per route, how many comments were handed over since `since` and when the newest was.
+
+        `pending` answers a different question, and the two were read as if they were the same one.
+        It counts what is still queued, for anyone, so it is 0 both when nothing arrived and when
+        everything already went out. A reader asking whether a chat was told something needs the
+        second case named, which is what this gives.
+        """
+        return self.db.execute("SELECT route, COUNT(*) AS n, MAX(delivered_at) AS newest "
+                               "FROM comment WHERE delivered_at IS NOT NULL AND delivered_at >= ? "
+                               "AND route IS NOT NULL GROUP BY route ORDER BY newest DESC",
+                               (since,)).fetchall()
+
     def delivered(self, ids: list[str], batch_id: str):
         self.db.executemany("UPDATE comment SET delivered_at=?, batch_id=? WHERE id=?",
                             [(time.time(), batch_id, i) for i in ids])

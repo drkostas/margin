@@ -53,6 +53,11 @@ def thread_of(o: Outline, comment_id: str) -> tuple[dict, list[dict]]:
     return root, sorted(rows, key=lambda x: x["createdAt"])
 
 
+#: how far back `status` looks when saying what reached a chat. A day covers "was I told about this
+#: today" without turning the line into a history, which is what the question is actually asking.
+DELIVERED_WINDOW_S = 24 * 3600
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="margin", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -187,6 +192,21 @@ def main(argv: list[str] | None = None) -> int:
         wait = batch.due_in(pend, time.time(), cfg.quiet_seconds, cfg.cap_seconds)
         print(f"{len(store.docs())} documents, {len(bad)} need attention, {len(pend)} comment(s) "
               "waiting" + (f", next batch in {int(wait)} s" if wait is not None else ""))
+        # \u2b50 AND WHAT ALREADY REACHED SOMEBODY, because the count above cannot say it. It counts
+        # what is still queued, so 0 means either that nothing arrived or that everything was handed
+        # over, and a reader holding a "N new comment(s)" notification beside a 0 picks the wrong one.
+        # Each line is a route, so the question "was this chat told" has an answer in the same output.
+        window = DELIVERED_WINDOW_S
+        out = store.delivered_since(time.time() - window)
+        hours = int(window // 3600)
+        if not out:
+            print(f"nothing delivered in the last {hours} h")
+        for row in out:
+            # \u26d4 THE TIME CARRIES ITS OFFSET. A bare time of day is a value whose meaning depends
+            # on where it is read, and a reader comparing one against a notification in another zone
+            # draws a timeline that is wrong by the difference without anything looking wrong.
+            when = time.strftime("%Y-%m-%d %H:%M:%S%z", time.localtime(row["newest"]))
+            print(f"delivered to {row['route']}: {row['n']} comment(s), the newest {when}")
         return 0
 
     if a.cmd == "anchors":
