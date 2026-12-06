@@ -151,6 +151,12 @@ QUIET = 60.0
 #: and after an attempt the person interrupted (another app came to the front), since they are
 #: using the phone: five minutes untouched before the next attempt
 QUIET_AFTER_LOSS = 300.0
+#: how many times a run brings the browser back to the front before it treats the phone as busy.
+#: A browser the launcher pushed aside is something the run can undo by itself, and charging it the
+#: long window above reads a loss the run could have fixed as a person picking the phone up. The
+#: bound matters because a browser that will not stay in front is a real failure, and a run that
+#: kept trying for ever would never say so.
+WINS_BACK = 3
 
 
 #: how often the wait looks at the phone again. SHORTER THAN QUIET on purpose, since a look every 30 s
@@ -254,6 +260,16 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
+def _lost_focus(why: str) -> bool:
+    """Whether an attempt was lost only because the app is no longer in front.
+
+    That is the one loss a run can undo, by starting the app again, so it is told apart from a phone
+    somebody is using. The text comes from claude_human.android.why_not, whose first check is which
+    window has focus.
+    """
+    return "does not have focus" in why
+
+
 class PhoneLost(RuntimeError):
     """The phone left adb, or its browser's debugging socket went, in the middle of a run."""
 
@@ -261,7 +277,12 @@ class PhoneLost(RuntimeError):
 #: the Do Not Disturb mode set while a run is in flight, and the mode put back afterwards. A
 #: notification that arrives mid-run draws a banner over the page, which moves what is under the
 #: fingers and fails a pinch that would otherwise have passed.
-DND_DURING, DND_AFTER = "priority", "off"
+#: The mode during a run is full silence rather than the priority mode, because priority still lets
+#: a heads-up banner through. A run that set priority recorded, in its own log, that it was waiting
+#: to pinch because a heads-up notification was taking touches on the screen, which is the one thing
+#: this setting exists to prevent. The mode put back is off, so the phone is never left quieter than
+#: it was found.
+DND_DURING, DND_AFTER = "on", "off"
 
 
 def set_dnd(serial: str, run_adb, mode: str) -> bool:
@@ -302,8 +323,10 @@ def run(page: Path, serial: str, *, package: str = "com.brave.browser", out: Pat
     if quiet and not quieted:
         print(f"the phone did not take Do Not Disturb, so a notification may cover the page")
     try:
+        wins = 0               # how many times the browser was brought back to the front
+        brought_back = False   # whether the last loss was one this run undid, so no long wait is owed
         for n in range(1, max(1, attempts) + 1):
-            why = wait_for_phone(QUIET if n == 1 else QUIET_AFTER_LOSS)
+            why = wait_for_phone(QUIET if n == 1 or brought_back else QUIET_AFTER_LOSS)
             if why is not None:
                 print(f"REFUSED: {why} (waited {wait_unlock:g} s, --wait-unlock waits longer)")
                 return 2
@@ -312,11 +335,25 @@ def run(page: Path, serial: str, *, package: str = "com.brave.browser", out: Pat
                 rows = _attempt(serial, package, url, port, out, adb, run_adb)
                 break
             except (PhoneLost, ab.BrowserError) as e:
-                print(f"{time.strftime('%H:%M')} attempt {n} lost the phone ({str(e)[:160]}); waiting for it again",
-                      flush=True)
-                rows = None
+                said = str(e)[:160]
+                rows, brought_back = None, False
+                if _lost_focus(said) and wins < WINS_BACK:
+                    wins += 1
+                    how = android.launch_how(serial, package, run_adb)
+                    now = android.focus(serial, run_adb) or "nothing focused"
+                    if how and package in now:
+                        brought_back = True
+                        print(f"{time.strftime('%H:%M')} attempt {n} lost {package} to another window, and this run "
+                              f"brought it back by {how} ({wins} of {WINS_BACK})", flush=True)
+                    else:
+                        print(f"{time.strftime('%H:%M')} attempt {n} lost {package}, and starting it again did not "
+                              f"put it in front ({now})", flush=True)
+                if not brought_back:
+                    print(f"{time.strftime('%H:%M')} attempt {n} lost the phone ({said}); waiting for it again",
+                          flush=True)
         if rows is None:
-            print(f"REFUSED: the phone was lost in each of {attempts} attempts")
+            print(f"REFUSED: the phone was lost in each of {attempts} attempts, and the browser was brought back to "
+                  f"the front {wins} time(s) of the {WINS_BACK} allowed")
             return 2
     finally:
         server.shutdown()
