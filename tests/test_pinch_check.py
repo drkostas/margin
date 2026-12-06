@@ -1,4 +1,7 @@
 """pinch_check.judge: a pinch on a fold page passes only when all four limits hold."""
+import pytest
+
+from margin import pinch_check as pc
 from margin.pinch_check import Page, expected, judge, plan, ready, table
 
 
@@ -112,3 +115,82 @@ def test_a_script_error_is_not_retried():
         assert "threw" in str(e) and ab.removed == []
     else:
         raise AssertionError("a script error was swallowed")
+
+
+# --- the phone is silenced for the run, and taken out of it however the run ends ---
+
+def test_set_dnd_sends_the_phones_own_words_and_reports_what_it_took():
+    sent = []
+
+    def run_adb(args):
+        sent.append(args)
+        return (0, "", "")
+
+    assert pc.set_dnd("HOST:PORT", run_adb, "priority") is True
+    assert sent == [["-s", "HOST:PORT", "shell", "cmd", "notification", "set_dnd", "priority"]]
+
+
+def test_set_dnd_reports_false_when_the_phone_refuses_it():
+    assert pc.set_dnd("HOST:PORT", lambda _a: (1, "", "no such command"), "off") is False
+
+
+def test_the_two_modes_are_the_pair_that_was_measured_on_a_real_phone():
+    # a run sets priority, and the mode it leaves behind is off: anything else would leave the
+    # phone quieter than the person left it
+    assert (pc.DND_DURING, pc.DND_AFTER) == ("priority", "off")
+
+
+def _fake_runner(sent, codes=None):
+    """stand in for android._runner: record every adb call, answer 0 unless told otherwise"""
+    def runner(args):
+        sent.append(args)
+        return ((codes or {}).get(tuple(args[-2:]), 0), "", "")
+    return lambda _adb, _x: runner
+
+
+def _dnd_calls(sent):
+    return [a[-1] for a in sent if "set_dnd" in a]
+
+
+def test_with_quiet_the_run_silences_the_phone_and_restores_it_even_when_it_refuses(tmp_path, monkeypatch):
+    android = pytest.importorskip("claude_human.android",
+                                  reason="pinch_check.run talks to a phone through claude_human, which is "
+                                         "not one of margin's test dependencies")
+    sent = []
+    monkeypatch.setattr(android, "_runner", _fake_runner(sent))
+    monkeypatch.setattr(pc, "wait_ready", lambda *a, **k: "the phone is locked")
+    page = tmp_path / "page.html"
+    page.write_text("<html></html>")
+    # the run cannot start (the phone is refused), which is exactly the path that used to leave
+    # a phone silent when the caller's own script forgot its trap
+    assert pc.run(page, "HOST:PORT", out=tmp_path / "out", quiet=True) == 2
+    assert _dnd_calls(sent) == ["priority", "off"]
+
+
+def test_without_quiet_the_run_touches_the_phones_notifications_at_all(tmp_path, monkeypatch):
+    android = pytest.importorskip("claude_human.android",
+                                  reason="pinch_check.run talks to a phone through claude_human, which is "
+                                         "not one of margin's test dependencies")
+    sent = []
+    monkeypatch.setattr(android, "_runner", _fake_runner(sent))
+    monkeypatch.setattr(pc, "wait_ready", lambda *a, **k: "the phone is locked")
+    page = tmp_path / "page.html"
+    page.write_text("<html></html>")
+    assert pc.run(page, "HOST:PORT", out=tmp_path / "out") == 2
+    assert _dnd_calls(sent) == []
+
+
+def test_a_phone_that_will_not_take_it_is_not_restored_and_the_run_goes_on(tmp_path, monkeypatch):
+    android = pytest.importorskip("claude_human.android",
+                                  reason="pinch_check.run talks to a phone through claude_human, which is "
+                                         "not one of margin's test dependencies")
+    sent = []
+    # the phone refuses set_dnd outright
+    monkeypatch.setattr(android, "_runner",
+                        _fake_runner(sent, {("set_dnd", "priority"): 1, ("set_dnd", "off"): 1}))
+    monkeypatch.setattr(pc, "wait_ready", lambda *a, **k: "the phone is locked")
+    page = tmp_path / "page.html"
+    page.write_text("<html></html>")
+    assert pc.run(page, "HOST:PORT", out=tmp_path / "out", quiet=True) == 2
+    # it tried once and did not pretend to put back something it never set
+    assert _dnd_calls(sent) == ["priority"]
