@@ -134,10 +134,11 @@ def test_set_dnd_reports_false_when_the_phone_refuses_it():
     assert pc.set_dnd("HOST:PORT", lambda _a: (1, "", "no such command"), "off") is False
 
 
-def test_the_two_modes_are_the_pair_that_was_measured_on_a_real_phone():
-    # a run sets priority, and the mode it leaves behind is off: anything else would leave the
-    # phone quieter than the person left it
-    assert (pc.DND_DURING, pc.DND_AFTER) == ("priority", "off")
+def test_a_run_asks_for_full_silence_and_leaves_the_phone_as_it_found_it():
+    # full silence during the run, because the priority mode still lets a heads-up banner through,
+    # and a banner over the page moves what is under the fingers. The mode left behind is off, so
+    # the phone is never quieter afterwards than the person left it.
+    assert (pc.DND_DURING, pc.DND_AFTER) == ("on", "off")
 
 
 def _fake_runner(sent, codes=None):
@@ -164,7 +165,7 @@ def test_with_quiet_the_run_silences_the_phone_and_restores_it_even_when_it_refu
     # the run cannot start (the phone is refused), which is exactly the path that used to leave
     # a phone silent when the caller's own script forgot its trap
     assert pc.run(page, "HOST:PORT", out=tmp_path / "out", quiet=True) == 2
-    assert _dnd_calls(sent) == ["priority", "off"]
+    assert _dnd_calls(sent) == ["on", "off"]
 
 
 def test_without_quiet_the_run_touches_the_phones_notifications_at_all(tmp_path, monkeypatch):
@@ -187,10 +188,73 @@ def test_a_phone_that_will_not_take_it_is_not_restored_and_the_run_goes_on(tmp_p
     sent = []
     # the phone refuses set_dnd outright
     monkeypatch.setattr(android, "_runner",
-                        _fake_runner(sent, {("set_dnd", "priority"): 1, ("set_dnd", "off"): 1}))
+                        _fake_runner(sent, {("set_dnd", "on"): 1, ("set_dnd", "off"): 1}))
     monkeypatch.setattr(pc, "wait_ready", lambda *a, **k: "the phone is locked")
     page = tmp_path / "page.html"
     page.write_text("<html></html>")
     assert pc.run(page, "HOST:PORT", out=tmp_path / "out", quiet=True) == 2
     # it tried once and did not pretend to put back something it never set
-    assert _dnd_calls(sent) == ["priority"]
+    assert _dnd_calls(sent) == ["on"]
+
+
+def test_a_lost_focus_is_the_one_loss_a_run_can_undo():
+    # the message claude_human.android.why_not gives when another window is in front
+    assert pc._lost_focus("not pinched: com.example.browser does not have focus (Window{a.launcher})")
+    # NEAR MISSES: losses that name the same app and the same run, and are not about focus at all.
+    # A run that treated these as recoverable would start the app again and pinch into a banner.
+    assert not pc._lost_focus("not pinched: a heads-up notification takes touches on the screen")
+    assert not pc._lost_focus("not pinched: somebody touched the phone 1 s ago")
+    assert not pc._lost_focus("could not open the page in com.example.browser")
+
+
+def _focus_run(tmp_path, monkeypatch, *, comes_back=True, attempts=5):
+    """Drive run() with every attempt losing the app's focus, and report what it did."""
+    android = pytest.importorskip("claude_human.android",
+                                  reason="pinch_check.run talks to a phone through claude_human, which is "
+                                         "not one of margin's test dependencies")
+    monkeypatch.setattr(android, "_runner", _fake_runner([]))
+    waits = []
+
+    def ready(*_a, **k):
+        waits.append(k.get("quiet"))
+        return None            # the phone is awake, unlocked and idle every time
+
+    monkeypatch.setattr(pc, "wait_ready", ready)
+    monkeypatch.setattr(android, "launch_how",
+                        lambda *_a, **_k: "activity com.example.browser/.Main" if comes_back else None)
+    monkeypatch.setattr(android, "focus",
+                        lambda *_a, **_k: "Window{com.example.browser/.Main}" if comes_back else "Window{a.launcher}")
+    monkeypatch.setattr(pc, "_attempt", lambda *_a, **_k: (_ for _ in ()).throw(
+        pc.PhoneLost("not pinched: com.example.browser does not have focus (Window{a.launcher})")))
+    page = tmp_path / "page.html"
+    page.write_text("<html></html>")
+    out = tmp_path / "out"
+    out.mkdir()
+    code = pc.run(page, "HOST:PORT", package="com.example.browser", out=out, quiet=False, attempts=attempts)
+    return code, waits
+
+
+def test_a_browser_pushed_aside_is_brought_back_a_bounded_number_of_times(tmp_path, monkeypatch, capsys):
+    code, waits = _focus_run(tmp_path, monkeypatch)
+    said = capsys.readouterr().out
+    assert code == 2
+    # it wins the app back exactly WINS_BACK times, and says so each time with which way worked
+    assert said.count("brought it back by activity com.example.browser/.Main") == pc.WINS_BACK
+    # and while it is winning the app back it is not charged the long window, which is the whole
+    # point: that window is for a phone somebody is using, not for a window the run can restore
+    assert waits[:pc.WINS_BACK + 1] == [pc.QUIET] * (pc.WINS_BACK + 1)
+    # once the bound is spent the loss is treated as the phone being busy again
+    assert waits[pc.WINS_BACK + 1:] == [pc.QUIET_AFTER_LOSS] * (len(waits) - pc.WINS_BACK - 1)
+    # and the refusal says which of the two happened, so a reader does not have to guess
+    assert f"brought back to the front {pc.WINS_BACK} time(s) of the {pc.WINS_BACK} allowed" in said
+
+
+def test_a_browser_that_will_not_come_to_the_front_is_said_so_and_not_counted(tmp_path, monkeypatch, capsys):
+    code, waits = _focus_run(tmp_path, monkeypatch, comes_back=False)
+    said = capsys.readouterr().out
+    assert code == 2
+    # starting it again did not put it in front, so the run says that rather than claiming a win
+    assert "did not put it in front (Window{a.launcher})" in said
+    assert "brought it back by" not in said
+    # and such an attempt is charged the long window, because the run has no way to fix it
+    assert waits[1:] == [pc.QUIET_AFTER_LOSS] * (len(waits) - 1)
