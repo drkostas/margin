@@ -18,7 +18,7 @@ page after each pinch through the browser's debugging socket and judges four lim
 It records the screen meanwhile (screen captures twice a second, made into an mp4 with ffmpeg) and writes a table (markdown) and the readings (JSON) beside the
 recording. Exit 0 only when every pinch passed.
 
-    margin pinch-check page.html --serial HOST:PORT [--package com.brave.browser] [--out DIR] [--wait-unlock S]
+    margin pinch-check page.html --serial HOST:PORT [--package com.brave.browser] [--out DIR] [--wait-unlock S] [--quiet]
 
 The test never unlocks the phone (a PIN or a fingerprint is the person's own). With --wait-unlock it
 waits, up to that many seconds, until the phone is awake, unlocked and untouched for a minute, so it
@@ -258,13 +258,26 @@ class PhoneLost(RuntimeError):
     """The phone left adb, or its browser's debugging socket went, in the middle of a run."""
 
 
+#: the Do Not Disturb mode set while a run is in flight, and the mode put back afterwards. A
+#: notification that arrives mid-run draws a banner over the page, which moves what is under the
+#: fingers and fails a pinch that would otherwise have passed.
+DND_DURING, DND_AFTER = "priority", "off"
+
+
+def set_dnd(serial: str, run_adb, mode: str) -> bool:
+    """Set the phone's Do Not Disturb mode; True when the phone took it."""
+    return run_adb(["-s", serial, "shell", "cmd", "notification", "set_dnd", mode])[0] == 0
+
+
 def run(page: Path, serial: str, *, package: str = "com.brave.browser", out: Path | None = None,
-        adb: str = "adb", wait_unlock: float = 0.0, attempts: int = 8, sleep=time.sleep,
+        adb: str = "adb", wait_unlock: float = 0.0, attempts: int = 8, quiet: bool = False, sleep=time.sleep,
         clock=time.monotonic) -> int:
     """Serve `page` to the phone, pinch it as plan() says, judge each pinch, and write the results.
     A phone that is lost in the middle (it left adb, its browser closed) is waited for again, within
     `wait_unlock`, and the run starts over, up to `attempts` times. Exit 0 when every pinch passed,
-    1 when one failed, 2 when the test could not run."""
+    1 when one failed, 2 when the test could not run.
+    With `quiet`, the phone is put in Do Not Disturb for the length of the run and taken out of it
+    however the run ends, so a caller cannot leave the phone silent by forgetting the second step."""
     from claude_human import android, android_browser as ab   # noqa: PLC0415
     out = Path(out or Path("/tmp/margin-pinch-check"))
     out.mkdir(parents=True, exist_ok=True)
@@ -285,6 +298,9 @@ def run(page: Path, serial: str, *, package: str = "com.brave.browser", out: Pat
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{port}/{page.name}"
     rows: list[dict] | None = None
+    quieted = quiet and set_dnd(serial, run_adb, DND_DURING)
+    if quiet and not quieted:
+        print(f"the phone did not take Do Not Disturb, so a notification may cover the page")
     try:
         for n in range(1, max(1, attempts) + 1):
             why = wait_for_phone(QUIET if n == 1 else QUIET_AFTER_LOSS)
@@ -304,6 +320,8 @@ def run(page: Path, serial: str, *, package: str = "com.brave.browser", out: Pat
             return 2
     finally:
         server.shutdown()
+        if quieted:
+            set_dnd(serial, run_adb, DND_AFTER)
     (out / "readings.json").write_text(json.dumps(rows, indent=1))
     (out / "results.md").write_text(table(rows) + "\n")
     print(table(rows))
