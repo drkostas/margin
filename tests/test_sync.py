@@ -341,8 +341,8 @@ class OutlineSpellsPatchesItsOwnWay(FakeOutline):
 
 
 def test_outlines_own_spelling_of_a_patch_is_published_not_cannot_patch(tmp_path):
-    # 2026-10-16: fifteen documents (and two of purchases' notes) stayed at cannot-patch, "find text
-    # not present: '\\**'", because a hunk set aside for its spelling broke the hunks planned after it
+    # Documents stayed at cannot-patch, "find text not present: '\\**'", because a hunk set aside
+    # for its spelling broke the hunks planned after it
     root = tmp_path / "repo"
     root.mkdir()
     (root / "note.md").write_text("# Note\n\nIntro.\n\nOld section.\n")
