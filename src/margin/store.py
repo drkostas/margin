@@ -153,6 +153,9 @@ class Store:
              c.get("resolved_at"), c.get("anchor_before")))
         return cur.rowcount == 1
 
+    def has_comment(self, comment_id: str) -> bool:
+        return self.db.execute("SELECT 1 FROM comment WHERE id=?", (comment_id,)).fetchone() is not None
+
     def set_place(self, comment_id: str, before: str | None) -> None:
         """Where a comment's passage sits: the words before it in its paragraph ("" when it opens
         it), or None when the text has no mark for it any more (anchor_lost)."""

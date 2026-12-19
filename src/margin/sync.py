@@ -19,6 +19,7 @@ from __future__ import annotations
 import difflib
 import fnmatch
 import hashlib
+import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -81,7 +82,7 @@ def _match(rel: str, patterns: list[str]) -> bool:
                (pat.startswith("**/") and fnmatch.fnmatch(rel, pat[3:])) for pat in patterns)
 
 
-def files(repo: Repo) -> list[str]:
+def files(repo: Repo, counts: dict[str, int] | None = None) -> list[str]:
     """Repo-relative paths of every markdown file margin publishes. Working tree, not git, so
     untracked and git-ignored docs are included on purpose.
 
@@ -95,7 +96,10 @@ def files(repo: Repo) -> list[str]:
     A repository inside another repository is skipped: it is someone else's code cloned into a
     project (a library's documentation, a vendored model zoo), not the project's own writing. A
     folder of projects that is not a repository keeps each project, even though each has its own
-    `.git`."""
+    `.git`.
+
+    `counts`, when given, receives how many files each walked folder holds (its own, not below it), so a
+    slow walk can say where its time went (heaviest)."""
     import os
     excludes = ALWAYS_EXCLUDE + repo.exclude
     md_only = all(p.lower().endswith(".md") for p in repo.include)
@@ -123,6 +127,8 @@ def files(repo: Repo) -> list[str]:
             in_repo[os.path.realpath(os.path.join(dirpath, d))] = inside or own
             keep.append(d)
         dirnames[:] = keep
+        if counts is not None:
+            counts[base.rstrip("/")] = len(filenames)
         for name in sorted(filenames):
             if md_only and not name.lower().endswith(".md"):
                 continue          # cheap: most of a big folder is not markdown at all
@@ -130,6 +136,32 @@ def files(repo: Repo) -> list[str]:
             if _match(rel, repo.include) and not _match(rel, excludes):
                 out.append(rel)
     return sorted(out)
+
+
+def heaviest(counts: dict[str, int], n: int = 3) -> list[tuple[str, int]]:
+    """The folders that hold most of a walk's files: for each of the `n` largest top-level folders, the folder
+    reached by going down while one child holds at least four fifths of its parent's files. So a dataset deep
+    inside a project is named by its own path, which is what an exclude pattern needs."""
+    total: dict[str, int] = {}
+    for folder, k in counts.items():
+        parts = folder.split("/") if folder else []
+        for d in range(len(parts) + 1):
+            key = "/".join(parts[:d])
+            total[key] = total.get(key, 0) + k
+    children: dict[str, list[str]] = {}
+    for f in total:
+        if f:
+            children.setdefault(f.rpartition("/")[0], []).append(f)
+    out = []
+    for top in sorted(children.get("", []), key=lambda f: (-total[f], f))[:n]:
+        f = top
+        while True:
+            big = max(children.get(f, []), key=lambda k: (total[k], k), default=None)
+            if big is None or total[big] < 0.8 * total[f]:
+                break
+            f = big
+        out.append((f, total[f]))
+    return out
 
 
 def tree(paths: list[str]) -> list[tuple[str, str | None]]:
@@ -205,9 +237,13 @@ def under_limit(hunks: list[tuple[str, str]], size: int, limit: int | None = Non
 
 
 class Syncer:
-    def __init__(self, outline: Outline, store: Store, repo: Repo, full: bool = False):
+    def __init__(self, outline: Outline, store: Store, repo: Repo, full: bool = False, walk: bool = True,
+                 slow_walk_seconds: float = 5.0):
         self.o, self.s, self.repo = outline, store, repo
         self.full = full        # also fetch documents whose file did not change
+        # False: re-read only the files margin already publishes (known), no walk for new ones
+        self.walk = walk
+        self.slow_walk_seconds = slow_walk_seconds
         self._collection: str | None = None
 
     # ---- the collection and the scratch draft
@@ -471,9 +507,51 @@ class Syncer:
             return src
         return str(pinned)
 
+    def known(self) -> list[str]:
+        """The source files of the documents margin already has for this repo, found without walking: a file's
+        own path, and a folder's README. A new file is found by the next walk; until then only these are read,
+        which on a large tree costs a stat each instead of the walk."""
+        import os
+        excludes = ALWAYS_EXCLUDE + self.repo.exclude
+        out = set()
+        for row in self.s.docs(self.repo.name):
+            if row["status"] == "missing-file":
+                # the walk decided it is not one of the repo's files (gone, or now inside a repository of its own,
+                # or excluded); reading it here would mark it found and the next walk would mark it gone again
+                continue
+            p = row["path"]
+            f = self.repo.path / p
+            if f.is_file():
+                rel = p
+            elif f.is_dir():
+                rel = next((f"{p}/{n}" for n in sorted(os.listdir(f)) if n.lower() == "readme.md"), None)
+            else:
+                rel = None
+            if rel and _match(rel, self.repo.include) and not _match(rel, excludes):
+                out.add(rel)
+        return sorted(out)
+
+    def walked(self) -> tuple[list[str], list[Result]]:
+        """files(), and when it took longer than slow_walk_seconds, a result naming its largest folders, once a
+        day for each repo, so the folder to exclude is found by name rather than paid for every pass."""
+        counts: dict[str, int] = {}
+        began = time.monotonic()
+        paths = files(self.repo, counts)
+        took = time.monotonic() - began
+        said = f"slow-walk:{self.repo.name}"
+        today = time.strftime("%Y-%m-%d")
+        if took < self.slow_walk_seconds or self.s.get(said) == today:
+            return paths, []
+        self.s.put(said, today)
+        big = ", ".join(f"{f} ({k:,} files)" for f, k in heaviest(counts))
+        return paths, [Result("", "slow-walk", f"the walk took {took:.1f} s over {len(counts):,} folders and "
+                                               f"{sum(counts.values()):,} files; largest: {big}")]
+
     def _run(self) -> list[Result]:
-        paths = files(self.repo)
-        results = []
+        if self.walk:
+            paths, results = self.walked()
+        else:
+            paths, results = self.known(), []
         seen = set()
         for key, src in tree(paths):
             seen.add(key)
@@ -490,7 +568,10 @@ class Syncer:
             except OutlineError as e:
                 results.append(Result(key, "error", str(e)))
         for row in self.s.docs(self.repo.name):
-            if row["path"] not in seen and row["status"] != "missing-file":
+            # a pass that did not walk knows only that a path is gone from the disk, not that a folder still
+            # standing has no file margin publishes, so it leaves that to the walk
+            if (row["path"] not in seen and row["status"] != "missing-file"
+                    and (self.walk or not (self.repo.path / row["path"]).exists())):
                 self.s.mark(self.repo.name, row["path"], "missing-file",
                             "the file is gone from the repo; the document is kept")
                 results.append(Result(row["path"], "missing-file"))
@@ -675,6 +756,13 @@ class Syncer:
             return Result(key, "drift", row["detail"] if "detail" in row.keys() else None)
         moved_key = f"moved:{row['doc_id']}"
         moved = self.s.get(moved_key)
+        refused_key = f"refused:{row['doc_id']}"
+        if (row["status"] in ("conflict", "outline-edited") and not (self.full or moved)
+                and self.s.get(refused_key) == ident):
+            # ⛔ NOR A CONFLICT OR AN OUTLINE EDIT, UNTIL ONE SIDE MOVES. Nothing here can settle it (a person or
+            # accept-file does), and reading the document again on every pass only repeated the same answer. The
+            # file's side is this version; the Outline side is the poll's flag (Inbox.moved_all).
+            return Result(key, row["status"], row["detail"])
         if not (repo_changed or self.full or moved or row["status"] != "ok"):
             # no API call. An edit made in Outline is flagged by the catch-up poll (Inbox.moved), and
             # otherwise found when the file next changes (edited_since below).
@@ -696,10 +784,12 @@ class Syncer:
         if outline_changed and repo_changed:
             self.s.mark(self.repo.name, key, "conflict",
                         "both the file and the Outline document changed since the last sync")
+            self.s.put(refused_key, ident)
             return Result(key, "conflict")
         if outline_changed:
             self.s.mark(self.repo.name, key, "outline-edited",
                         "the Outline document was edited; the repo file is unchanged")
+            self.s.put(refused_key, ident)
             return Result(key, "outline-edited")
         # ⛔ A FILE PUT BACK TO ITS BASELINE IS NOT DONE WHILE MARGIN'S OWN PATCHES MOVED THE DOCUMENT. A pass
         # that ended in cannot-patch or drift had patched the document toward a newer version, so with the

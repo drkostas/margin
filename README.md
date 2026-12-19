@@ -43,6 +43,11 @@ cap_seconds = 900
 
 [notify]
 command = ["my-notifier", "{route}"]     # receives each batch as JSON on stdin; {text}, {repo} and {repo_path} are filled in
+fallback_route = "triage"                # optional: where a batch goes when the notifier refuses its route
+
+[sync]
+walk_seconds = 900                       # how often `margin serve` looks for new files; 0 looks on every pass
+slow_walk_seconds = 5                    # a longer walk names its largest folders, once a day
 
 [[repo]]
 name = "my-project"                      # the Outline collection
@@ -60,7 +65,7 @@ Outline refuses to send webhooks to private addresses. If margin runs on the sam
 ```bash
 margin sync                  # publish what changed, in every configured repo
 margin sync my-project --full
-margin serve                 # webhook receiver, catch-up poll, batching and a sync every minute
+margin serve                 # webhook receiver, catch-up poll, batching, and a sync of changed files every minute
 margin status                # documents that need attention, comments waiting
 margin reply <comment-id> "Changed to five minutes, see the Lifetime section."
 margin resolve <comment-id>

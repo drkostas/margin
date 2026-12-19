@@ -6,8 +6,11 @@ tell "the text to patch was not found" (404) from "not allowed" (403) from "the 
 """
 from __future__ import annotations
 
+import http.client
+import io
 import json
 import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -38,11 +41,75 @@ GATEWAY = (502, 503, 504)
 
 
 class Outline:
+    #: a kept connection is used again only this soon after its last answer. A server closes an idle
+    #: connection after a few seconds of its own choosing, so one that sat longer is opened afresh rather
+    #: than found closed in the middle of a request.
+    REUSE_SECONDS = 2.0
+
     def __init__(self, url: str, api_key: str, timeout: float = 30.0):
         self.url = url.rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
         self._me: dict | None = None
+        self._local = threading.local()     # one kept connection for each thread that calls
+        self.requests = 0                   # how many requests were sent, and on how many
+        self.connections = 0                # connections, so a pass can say what it cost
+
+    # ---- the connection: kept open across the calls of a pass, so each call does not pay for a new
+    # TLS handshake (a tenth of a busy serve loop's time went to handshakes before this)
+    def _connection(self, u) -> tuple[http.client.HTTPConnection, bool]:
+        conn = getattr(self._local, "conn", None)
+        if conn is not None and time.monotonic() - getattr(self._local, "last", 0.0) <= self.REUSE_SECONDS:
+            return conn, True
+        self._drop()
+        cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+        conn = cls(u.hostname, u.port, timeout=self.timeout)
+        self._local.conn = conn
+        self.connections += 1
+        return conn, False
+
+    def _drop(self) -> None:
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            conn.close()
+        self._local.conn = None
+
+    def _open(self, req: urllib.request.Request):
+        """Send `req` on this thread's kept connection, and answer as urlopen does: a readable answer, an
+        HTTPError for a status of 400 or more, a URLError when the request could not be sent. A kept
+        connection the server had already closed is retried once on a new one. Nothing else is retried
+        here, so a request the server may have acted on is never sent twice by this layer."""
+        u = urllib.parse.urlsplit(req.full_url)
+        path = u.path + (f"?{u.query}" if u.query else "")
+        headers = dict(req.header_items())
+        for attempt in (0, 1):
+            conn, reused = self._connection(u)
+            try:
+                conn.request(req.get_method(), path, req.data, headers)
+            except (http.client.HTTPException, OSError) as e:
+                self._drop()
+                if reused and attempt == 0:
+                    continue
+                raise urllib.error.URLError(e) from e
+            try:
+                r = conn.getresponse()
+                body = r.read()
+            except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError):
+                self._drop()
+                if reused and attempt == 0:
+                    continue        # closed by the server while it sat idle: the request was not read
+                raise
+            except BaseException:
+                self._drop()
+                raise
+            self.requests += 1
+            self._local.last = time.monotonic()
+            if r.will_close:
+                self._drop()
+            if r.status >= 400:
+                raise urllib.error.HTTPError(req.full_url, r.status, r.reason, r.headers, io.BytesIO(body))
+            return io.BytesIO(body)
+        raise AssertionError("unreachable")
 
     def call(self, method: str, body: dict | None = None, retries: int = 3,
              headers: dict | None = None) -> dict:
@@ -53,7 +120,7 @@ class Outline:
              **(headers or {})})
         for attempt in range(retries + 1):
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                with self._open(req) as r:
                     return json.loads(r.read())
             except urllib.error.HTTPError as e:
                 raw = e.read().decode(errors="replace")
@@ -195,11 +262,14 @@ class Outline:
             raise OutlineError("upload", e.code, "", e.read().decode(errors="replace")[:200])
         return d["attachment"]["url"]
 
-    def documents(self, collection_id: str, limit: int = 5):
-        """The collection's documents, the most recently updated first. Each comes with its text, so the
-        pages are small and a caller stops reading once it reaches what it saw before."""
-        return self.paged("documents.list", {"collectionId": collection_id, "sort": "updatedAt",
-                                             "direction": "DESC"}, limit=limit)
+    def documents(self, collection_id: str | None = None, limit: int = 10):
+        """The documents of a collection, or of every collection the key can read when none is named, the most
+        recently updated first. Each comes with its text, so the pages are small and a caller stops reading
+        once it reaches what it saw before."""
+        body = {"sort": "updatedAt", "direction": "DESC"}
+        if collection_id:
+            body["collectionId"] = collection_id
+        return self.paged("documents.list", body, limit=limit)
 
     # ---- comments
     def comments(self, collection_id: str | None = None, document_id: str | None = None):

@@ -20,7 +20,7 @@ def http_error(code, body=b""):
 
 
 def serve(monkeypatch, answers):
-    """urlopen raises or returns each of `answers` in turn; sleeping costs nothing."""
+    """The request raises or returns each of `answers` in turn; sleeping costs nothing."""
     calls = []
 
     def urlopen(req, timeout=None):
@@ -30,7 +30,8 @@ def serve(monkeypatch, answers):
             raise a
         return Reply(a)
 
-    monkeypatch.setattr(outline.urllib.request, "urlopen", urlopen)
+    # every request goes through Outline._open, which answers as urlopen does
+    monkeypatch.setattr(outline.Outline, "_open", lambda self, req: urlopen(req))
     monkeypatch.setattr(outline.time, "sleep", lambda s: None)
     return calls
 

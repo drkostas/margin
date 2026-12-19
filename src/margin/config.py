@@ -23,6 +23,16 @@
                                               # repo of the batch. cwd is optional.
     author_command = ["who-am-i"]             # optional: prints the route of whoever runs
                                               # `margin link`; their documents' comments go there
+    fallback_route = "triage"                 # optional: where a batch goes when the notifier
+                                              # refuses its route, with the refusal and the
+                                              # route it was meant for
+
+    [sync]
+    walk_seconds = 900                        # how often `margin serve` walks every repo for new
+                                              # files; the passes between only re-read the files
+                                              # it already publishes. 0 walks on every pass.
+    slow_walk_seconds = 5                     # a walk longer than this names its largest folders,
+                                              # once a day, so a folder to exclude is found by name
 
     [[repo]]
     name = "my-project"                       # becomes the Outline collection
@@ -93,6 +103,9 @@ class Config:
     author_command: list[str] | None
     repos: list[Repo]
     state: Path
+    notify_fallback: str | None = None
+    walk_seconds: float = 900.0
+    slow_walk_seconds: float = 5.0
 
     def run(self, argv: list[str]) -> str:
         return subprocess.check_output(argv, text=True).strip()
@@ -125,7 +138,7 @@ class Config:
 
 def load(path: Path = DEFAULT_PATH) -> Config:
     raw = tomllib.loads(path.read_text())
-    o, i, b, n = (raw.get(k, {}) for k in ("outline", "intake", "batch", "notify"))
+    o, i, b, n, y = (raw.get(k, {}) for k in ("outline", "intake", "batch", "notify", "sync"))
     repos = [Repo(name=r["name"], path=Path(r["path"]).expanduser(),
                   include=r.get("include", ["**/*.md"]), exclude=r.get("exclude", []),
                   route=r.get("route", r["name"]), routes=r.get("routes", {}))
@@ -142,7 +155,9 @@ def load(path: Path = DEFAULT_PATH) -> Config:
         notify_command=n.get("command"),
         notify_cwd=Path(n["cwd"]).expanduser() if n.get("cwd") else None,
         mcp_url=o.get("mcp_url"), repos=repos, author_command=n.get("author_command"),
-        state=Path(raw.get("state", DEFAULT_STATE)).expanduser())
+        state=Path(raw.get("state", DEFAULT_STATE)).expanduser(),
+        notify_fallback=n.get("fallback_route") or None,
+        walk_seconds=float(y.get("walk_seconds", 900)), slow_walk_seconds=float(y.get("slow_walk_seconds", 5)))
 
 
 def locate(cfg: Config, file: Path) -> tuple[Repo, str, Path] | None:
