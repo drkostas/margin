@@ -87,9 +87,9 @@ class FakeOutline:
     def comments(self, collection_id=None, document_id=None):
         return []
 
-    def documents(self, collection_id, limit=5):
+    def documents(self, collection_id=None, limit=10):
         self.calls.append("documents.list")
-        rows = [d for d in self.docs.values() if d.get("collectionId") == collection_id]
+        rows = [d for d in self.docs.values() if collection_id is None or d.get("collectionId") == collection_id]
         for d in sorted(rows, key=lambda d: d["updatedAt"], reverse=True):
             self.calls.append(f"listed {d['id']}")
             yield dict(d)
@@ -273,7 +273,7 @@ def test_the_first_poll_flags_nothing(tmp_path):
     root, o, s, doc_id = world(tmp_path)
     o.edit_as(doc_id, ALEX, o.docs[doc_id]["text"] + "\n\nA line typed in Outline.")
     poller(tmp_path, o, s).poll()
-    assert s.s.with_prefix("moved:") == [] and s.s.get("docs-poll:repo") == o.docs[doc_id]["updatedAt"]
+    assert s.s.with_prefix("moved:") == [] and s.s.get("docs-poll:*") == o.docs[doc_id]["updatedAt"]
 
 
 def test_margins_own_writes_are_not_flagged(tmp_path):

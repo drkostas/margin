@@ -34,6 +34,12 @@ EVENTS = ["comments.create", "comments.update"]
 BEFORE = 40
 
 
+def log(msg: str, err: bool = False) -> None:
+    """One line of the serve log, opening with the local time, so when something began and how long a pass
+    took can be read from the log itself."""
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}", file=sys.stderr if err else sys.stdout, flush=True)
+
+
 def anchor_before(doc: dict | None, comment_id: str) -> str | None:
     """The text before a comment's passage in its paragraph (at most BEFORE characters, "" when the
     passage opens the paragraph), or None when the document has no mark for the comment. A passage's
@@ -93,6 +99,8 @@ class Inbox:
         self.agent_id = outline.me()["id"]
         self.repos = {r.name: r for r in cfg.repos}
         self.lock = threading.Lock()
+        self.held: dict[str, tuple[float, float]] = {}   # route: (when to try again, the wait that was set)
+        self.said: dict[str, str] = {}                     # route: the refusal last printed for it
 
     # ---- recording
     def route_of(self, document_id: str) -> str | None:
@@ -194,54 +202,105 @@ class Inbox:
         return "recorded" if self.record(model, "webhook") else "known"
 
     # ---- the catch-up poll
+    #: the statuses whose document an edit in Outline flags for the next sync pass. A document refused as a
+    #: conflict or as edited in Outline is looked at again only when one side changes (Syncer.one), and
+    #: this flag is how the Outline side says it changed.
+    FLAGGED = ("ok", "conflict", "outline-edited")
+
+    def collections(self) -> dict[str, str]:
+        """{collection id: repo name} for every configured repo margin has made a collection for."""
+        out = {}
+        for r in self.cfg.repos:
+            cid = self.s.get(f"collection:{r.name}")
+            if cid:
+                out[cid] = r.name
+        return out
+
+    def _mark(self, key: str, old_prefix: str, ids: dict[str, str], oldest: bool) -> str | None:
+        """Where a workspace read starts: its own mark, else one of the per-collection marks an older margin
+        kept, else None, for a first read. `oldest` takes the oldest of them, so nothing between them is
+        skipped; otherwise the newest, which is right when every collection was read up to the last poll."""
+        mark = self.s.get(key)
+        if mark is not None:
+            return mark
+        olds = [m for m in (self.s.get(f"{old_prefix}{name}") for name in ids.values()) if m]
+        return (min(olds) if oldest else max(olds)) if olds else None
+
     def poll(self) -> int:
-        n = 0
-        for repo in self.cfg.repos:
-            cid = self.s.get(f"collection:{repo.name}")
-            if not cid:
-                continue
-            key = f"poll:{repo.name}"
-            mark = self.s.get(key)
-            newest = mark
-            for c in self.o.comments(collection_id=cid):
-                if mark and c["createdAt"] <= mark:
-                    break
-                newest = max(newest or "", c["createdAt"])
-                if mark is None:
-                    continue          # first run: learn where we are, deliver nothing old
-                n += self.record(c, "poll")
-            if mark is None and newest is None:
-                # first run on a collection with no comments yet: start from now, or the next
-                # pass would think it is the first run again and skip the first comments
-                newest = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
-            if newest:
-                self.s.put(key, newest)
-            self.moved(repo.name, cid)
+        """Read comments and document changes once for the whole workspace, newest first, down to what the
+        previous poll saw. One read for every collection, where reading collection by collection cost two
+        requests for each, most of them answering that nothing had changed."""
+        ids = self.collections()
+        if not ids:
+            return 0
+        n = self.poll_comments(ids)
+        self.moved_all(ids)
         return n
 
-    def moved(self, repo: str, collection_id: str) -> int:
-        """Flag each synced document of the collection whose updatedAt is not the one margin recorded at its
-        own last write, so the next sync pass looks at it (Syncer.one). That is how an edit made in Outline to
-        a file that has not changed is found, now that margin does not subscribe to documents.update. The
-        documents come newest first, and reading stops at the newest one the previous poll saw. The first
-        poll of a collection only learns where it is."""
-        key = f"docs-poll:{repo}"
-        mark = self.s.get(key)
+    def poll_comments(self, ids: dict[str, str]) -> int:
+        key = "poll:*"
+        # ⭐ the oldest: a comment skipped here is never delivered, and the few comments since cost a page or so
+        mark = self._mark(key, "poll:", ids, oldest=True)
+        newest, n = mark, 0
+        where: dict[str, bool] = {}
+        for c in self.o.comments():
+            if mark and c["createdAt"] <= mark:
+                break
+            newest = max(newest or "", c["createdAt"])
+            if mark is None:
+                continue          # first run: learn where we are, deliver nothing old
+            if self.s.has_comment(c["id"]) or not self._ours(c["documentId"], ids, where):
+                continue
+            n += self.record(c, "poll")
+        if mark is None and newest is None:
+            # first run in a workspace with no comments yet: start from now, or the next pass would think it
+            # is the first run again and skip the first comments
+            newest = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+        if newest:
+            self.s.put(key, newest)
+        return n
+
+    def _ours(self, document_id: str, ids: dict[str, str], where: dict[str, bool]) -> bool:
+        """Whether a document is in one of margin's collections: a document margin published is, and any
+        other is asked of Outline once per poll."""
+        if document_id not in where:
+            if self.s.doc_by_id(document_id) is not None:
+                where[document_id] = True
+            else:
+                try:
+                    where[document_id] = self.o.document(document_id).get("collectionId") in ids
+                except OutlineError:
+                    where[document_id] = False
+        return where[document_id]
+
+    def moved_all(self, ids: dict[str, str]) -> int:
+        """Flag each synced document whose updatedAt is not the one margin recorded at its own last write, so
+        the next sync pass looks at it (Syncer.one). That is how an edit made in Outline to a file that has not
+        changed is found, now that margin does not subscribe to documents.update. The documents come newest
+        first, and reading stops at the newest one the previous poll saw. The first poll only learns where it is."""
+        key = "docs-poll:*"
+        # ⭐ the newest: each collection was read down to its own mark at the last poll, so every document
+        # updated before the newest mark was seen. The oldest mark of a quiet collection can be months old, and
+        # reading the workspace back to it pages through every document updated since, each with its text. A
+        # flag missed here (a poll that failed for one collection) is found when the file next changes.
+        mark = self._mark(key, "docs-poll:", ids, oldest=False)
         newest, n = mark, 0
         try:
-            for d in self.o.documents(collection_id):
+            for d in self.o.documents():
                 at = d.get("updatedAt") or ""
                 if mark and at <= mark:
                     break
                 newest = max(newest or "", at)
                 if mark is None:
-                    break                 # the first page tells where the collection is
+                    break                 # the first page tells where the workspace is
+                if d.get("collectionId") not in ids:
+                    continue
                 row = self.s.doc_by_id(d["id"])
-                if row is not None and row["status"] == "ok" and at != row["outline_updated_at"]:
+                if row is not None and row["status"] in self.FLAGGED and at != row["outline_updated_at"]:
                     self.s.put(f"moved:{d['id']}", at)
                     n += 1
         except OutlineError as e:
-            print(f"margin: documents of {repo} not read: {e}", file=sys.stderr, flush=True)
+            log(f"margin: documents not read: {e}", err=True)
             return n
         if newest:
             self.s.put(key, newest)
@@ -277,20 +336,44 @@ class Inbox:
         return {"route": route, "comments": items, "text": text,
                 "repo": repo.name if repo else "", "repo_path": str(repo.path) if repo else ""}
 
+    #: a refused batch waits this long before it is tried again, twice as long after each refusal, up to HOLD_MAX
+    HOLD_FIRST, HOLD_MAX = 60.0, 3600.0
+
     def deliver(self, now: float | None = None) -> list[str]:
         now = time.time() if now is None else now
         sent = []
         with self.lock:
             due = batch.ready(self.s.pending(), now, self.cfg.quiet_seconds, self.cfg.cap_seconds)
         for route, rows in due.items():
+            held = self.held.get(route)
+            if held and now < held[0]:
+                continue                     # refused before: waits out its hold, not tried on every pass
             msg = self.render(route, rows)
             bid = uuid.uuid4().hex[:12]
             msg["batch_id"] = bid
-            if self.notify(route, msg):
+            to = route
+            ok = self.notify(route, msg)
+            fallback = self.cfg.notify_fallback
+            if not ok and fallback and fallback != route:
+                # ⭐ A REFUSED ROUTE DOES NOT LOSE THE COMMENTS. They go to the fallback route with the refusal and
+                # the route they were meant for, so somebody answers them and can fix the route.
+                ok = self.notify(fallback, self.redirected(msg, route, self.said.get(route, "")))
+                to = fallback
+            if ok:
                 with self.lock:
                     self.s.delivered([r["id"] for r in rows], bid)
-                sent.append(route)
+                self.held.pop(route, None)
+                sent.append(route if to == route else f"{fallback} (meant for {route})")
+            else:
+                wait = min(held[1] * 2, self.HOLD_MAX) if held else self.HOLD_FIRST
+                self.held[route] = (now + wait, wait)
         return sent
+
+    @staticmethod
+    def redirected(msg: dict, route: str, refusal: str) -> dict:
+        lead = (f"These comments were meant for the route {route}, and the notifier refused it"
+                + (f" ({refusal})" if refusal else "") + ". They came to the fallback route instead.\n\n")
+        return {**msg, "route_meant": route, "refusal": refusal, "text": lead + msg["text"]}
 
     def notify(self, route: str, msg: dict) -> bool:
         if not self.cfg.notify_command:
@@ -306,8 +389,17 @@ class Inbox:
         p = subprocess.run(argv, input=json.dumps(msg), text=True, capture_output=True,
                            cwd=self.cfg.notify_cwd)
         if p.returncode != 0:
-            print(f"notifier failed for {route} ({p.returncode}): {p.stderr.strip()[:300]}",
-                  file=sys.stderr, flush=True)
+            # ⭐ BOTH STREAMS, AND ONCE. A notifier may give its reason on standard output, and printing only the
+            # error stream showed nothing but its banner on every pass, so the same unexplained line filled the log.
+            why = " ".join(f"{name}: {' '.join(text.split())[:300]}" for name, text in
+                           (("stdout", p.stdout), ("stderr", p.stderr)) if text.strip())
+            refusal = f"exit {p.returncode}" + (f", {why}" if why else "")
+            said = vars(self).setdefault("said", {})      # set in __init__; a caller may skip it
+            if said.get(route) != refusal:
+                said[route] = refusal
+                log(f"notifier refused the batch for {route}: {refusal}", err=True)
+        else:
+            vars(self).setdefault("said", {}).pop(route, None)
         return p.returncode == 0
 
 
@@ -346,19 +438,27 @@ def serve(inbox: Inbox, sync_pass=None, sync_every: float = 60.0) -> None:
 
     httpd = ThreadingHTTPServer((host, int(port)), Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    print(f"margin listening on {inbox.cfg.listen}", flush=True)
+    log(f"margin listening on {inbox.cfg.listen}")
     last_poll = last_sync = 0.0
     while True:
         now = time.time()
+        began, did = time.monotonic(), []
+        sent0, opened0 = getattr(inbox.o, "requests", 0), getattr(inbox.o, "connections", 0)
         try:
             if now - last_sync >= sync_every and sync_pass:
-                sync_pass()
+                did.append(sync_pass() or "sync")
                 last_sync = now
             if now - last_poll >= inbox.cfg.poll_seconds:
                 inbox.poll()
+                did.append("poll")
                 last_poll = now
             for route in inbox.deliver(now):
-                print(f"delivered a batch to {route}", flush=True)
+                log(f"delivered a batch to {route}")
         except Exception as e:
-            print(f"loop error: {e}", file=sys.stderr, flush=True)
+            log(f"loop error: {e}", err=True)
+        if did:
+            # ⭐ every pass ends with its length and what it cost Outline, so a slow pass is read from the log
+            log(f"pass: {', '.join(did)} in {time.monotonic() - began:.1f} s, "
+                f"{getattr(inbox.o, 'requests', 0) - sent0} request(s) on "
+                f"{getattr(inbox.o, 'connections', 0) - opened0} new connection(s)")
         time.sleep(5)

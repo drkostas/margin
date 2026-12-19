@@ -20,7 +20,7 @@ import time
 
 from . import batch
 from .config import DEFAULT_PATH, load, locate
-from .inbox import EVENTS, Inbox, serve
+from .inbox import EVENTS, Inbox, log, serve
 from .outline import Outline, comment_text, pin_host
 from .store import Store
 from .sync import Syncer
@@ -134,12 +134,13 @@ def main(argv: list[str] | None = None) -> int:
     o = connect(cfg)
     store = Store(cfg.state)
 
-    def sync_all(names=(), full=False, quiet=True):
+    def sync_all(names=(), full=False, quiet=True, walk=True):
         out = []
         for repo in cfg.repos:
             if names and repo.name not in names:
                 continue
-            for r in Syncer(o, store, repo, full=full).run():
+            for r in Syncer(o, store, repo, full=full, walk=walk,
+                            slow_walk_seconds=cfg.slow_walk_seconds).run():
                 if not quiet or r.action != "unchanged":
                     out.append((repo.name, r))
         return out
@@ -165,14 +166,29 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as e:                   # the poll still delivers without the webhook
             print(f"webhook not ensured: {e}", file=sys.stderr, flush=True)
 
-        def sync_pass():
-            for repo, r in sync_all():
-                print(f"sync: {r.action} {repo}/{r.path}" + (f"  ({r.detail})" if r.detail else ""),
-                      flush=True)
+        walked = {"at": None}
+        said: dict = {}
+
+        def sync_pass() -> str:
+            # ⭐ THE WALK FOR NEW FILES RUNS EVERY walk_seconds, NOT EVERY PASS. One walk of a large tree cost most of
+            # a busy loop's time, and every file it finds again is already known. `margin link` publishes a new
+            # file at once, and `margin sync` walks, so only a file written without either waits for the next walk.
+            now = time.monotonic()
+            walk = walked["at"] is None or now - walked["at"] >= cfg.walk_seconds
+            if walk:
+                walked["at"] = now
+            for repo, r in sync_all(walk=walk):
+                k = (repo, r.path)
+                if r.action in ("conflict", "outline-edited", "cannot-patch", "drift", "too-big") \
+                        and said.get(k) == (r.action, r.detail):
+                    continue            # still where it was: said once, not on every pass
+                said[k] = (r.action, r.detail)
+                log(f"sync: {r.action} {repo}/{r.path}" + (f"  ({r.detail})" if r.detail else ""))
                 # a changed text moves its passages, and a rewritten one loses its mark
                 row = store.doc(repo, r.path) if r.action in ("patched", "outline-edited") else None
                 if row:
                     inbox.place(row["doc_id"])
+            return "sync with a walk" if walk else "sync of known files"
 
         serve(inbox, sync_pass)
         return 0
