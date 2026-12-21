@@ -16,7 +16,7 @@ import pytest
 
 from margin import sync
 from margin.config import Config, Repo, load
-from margin.inbox import Inbox, log
+from margin.inbox import Inbox, log, routed_now
 from margin.outline import Outline, OutlineError
 from margin.store import Store
 from margin.sync import Syncer, heaviest
@@ -348,6 +348,74 @@ def test_a_refused_batch_with_no_fallback_waits_longer_each_time_and_says_why_on
     assert capsys.readouterr().err.count("notifier refused the batch for gone") == 1
     assert [r["id"] for r in s.pending()] == ["c1"]                          # kept, never dropped
 
+
+
+# ---- a comment is sent where the settings say when it is sent
+def again(inbox: Inbox, s: Store, repos) -> Inbox:
+    """The same store and notifier under changed settings, as `margin serve` reads them after a restart."""
+    cfg = config(inbox.cfg.state.parent, repos)
+    cfg.notify_command = inbox.cfg.notify_command
+    return Inbox(cfg, inbox.o, s)
+
+
+def sent_to(out: Path) -> list[tuple[str, list]]:
+    return [(x["route"], [(c["id"], c["route_at_arrival"]) for c in x["msg"]["comments"]])
+            for x in map(json.loads, out.read_text().splitlines())] if out.exists() else []
+
+
+def test_a_waiting_comment_goes_where_the_settings_say_when_it_is_sent(tmp_path):
+    """A comment can wait for a long time (its batch, or a route that refuses), and the settings can change while it
+    waits. It used to go where its document went when it ARRIVED, so a document moved to another route still sent
+    its waiting comments to the old one, which then read them as its own work."""
+    inbox, s, out = notifier(tmp_path, set())
+    moved = again(inbox, s, [Repo(name="notes", path=tmp_path, route="plans")])
+    assert moved.deliver(now=10**10) == ["plans"]
+    assert sent_to(out) == [("plans", [("c1", "gone")])]          # the arrival route is kept beside it
+    row = s.db.execute("SELECT route, delivered_at FROM comment WHERE id='c1'").fetchone()
+    assert row["route"] == "gone" and row["delivered_at"] is not None   # as history, and never rewritten
+    assert s.pending() == []
+
+
+def test_a_route_named_for_the_path_after_arrival_wins_too(tmp_path):
+    inbox, s, out = notifier(tmp_path, set())
+    named = again(inbox, s, [Repo(name="notes", path=tmp_path, route="gone", routes={"plan.md": "planner"})])
+    assert named.deliver(now=10**10) == ["planner"]
+    assert sent_to(out) == [("planner", [("c1", "gone")])]
+
+
+def test_the_same_settings_send_it_where_it_arrived(tmp_path):
+    """The near miss: with no change, the route worked out at the send is the arrival route."""
+    inbox, _s, out = notifier(tmp_path, set())
+    assert inbox.deliver(now=10**10) == ["gone"]
+    assert sent_to(out) == [("gone", [("c1", "gone")])]
+
+
+def test_a_document_no_repo_holds_any_more_keeps_its_arrival_route(tmp_path):
+    """Settings that no longer name the document's repo give no route at all, and a comment with none would never be
+    sent. It keeps the one it arrived with."""
+    inbox, s, out = notifier(tmp_path, set())
+    dropped = again(inbox, s, [Repo(name="elsewhere", path=tmp_path, route="other")])
+    assert dropped.deliver(now=10**10) == ["gone"]
+    assert sent_to(out) == [("gone", [("c1", "gone")])]
+
+
+def test_a_refused_new_route_still_reaches_the_fallback_naming_the_new_route(tmp_path):
+    inbox, s, out = notifier(tmp_path, {"plans"}, notify_fallback="triage")
+    cfg = config(tmp_path, [Repo(name="notes", path=tmp_path, route="plans")], notify_fallback="triage")
+    cfg.notify_command = inbox.cfg.notify_command
+    assert Inbox(cfg, inbox.o, s).deliver(now=10**10) == ["triage (meant for plans)"]
+    assert sent_to(out) == [("triage", [("c1", "gone")])]
+
+
+def test_routed_now_asks_once_for_each_document_and_keeps_both_routes():
+    asked = []
+    rows = [{"id": "a", "document_id": "d1", "route": "old"}, {"id": "b", "document_id": "d1", "route": "old"},
+            {"id": "c", "document_id": "d2", "route": "kept"}]
+    got = routed_now(rows, lambda doc: asked.append(doc) or {"d1": "new"}.get(doc))
+    assert asked == ["d1", "d2"]
+    assert [(r["id"], r["route"], r["route_at_arrival"]) for r in got] == [
+        ("a", "new", "old"), ("b", "new", "old"), ("c", "kept", "kept")]
+    assert rows[0]["route"] == "old"                                   # the rows read are not changed
 
 def test_every_log_line_opens_with_the_time(capsys):
     log("hello")

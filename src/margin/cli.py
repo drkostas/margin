@@ -20,7 +20,7 @@ import time
 
 from . import batch
 from .config import DEFAULT_PATH, load, locate
-from .inbox import EVENTS, Inbox, log, serve
+from .inbox import EVENTS, Inbox, log, route_for, routed_now, serve
 from .outline import Outline, comment_text, pin_host
 from .store import Store
 from .sync import Syncer
@@ -201,7 +201,8 @@ def main(argv: list[str] | None = None) -> int:
         bad = [d for d in store.docs() if d["status"] != "ok"]
         for d in bad:
             print(f"{d['status']:18} {d['repo']}/{d['path']}  {d['detail'] or ''}")
-        pend = store.pending()
+        repos = {r.name: r for r in cfg.repos}
+        pend = routed_now(store.pending(), lambda doc: route_for(repos, store, doc))
         wait = batch.due_in(pend, time.time(), cfg.quiet_seconds, cfg.cap_seconds)
         print(f"{len(store.docs())} documents, {len(bad)} need attention, {len(pend)} comment(s) "
               "waiting" + (f", next batch in {int(wait)} s" if wait is not None else ""))
