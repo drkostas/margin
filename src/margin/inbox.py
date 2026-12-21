@@ -93,6 +93,40 @@ def verify(secret: str | None, header: str | None, body: bytes, tolerance: float
     return fresh and hmac.compare_digest(want, s)
 
 
+def route_for(repos: dict, store: Store, document_id: str) -> str | None:
+    """Where a document's comments go under the settings as they are now: the route `routes` names for its path,
+    else whoever last linked it (recorded by `margin link`), else the repo's route. None when no configured repo
+    holds the document."""
+    row = store.doc_by_id(document_id)
+    repo = repos.get(row["repo"]) if row else None
+    if repo is None:
+        return None
+    return repo.named_route(row["path"]) or store.get(f"author:{document_id}") or repo.route
+
+
+def routed_now(rows, route_of) -> list[dict]:
+    """The waiting comments as dicts, each sent where the settings say NOW. `route_of(document_id)` gives that
+    route, once for each document. The route a comment was given when it arrived is kept as `route_at_arrival`,
+    for history only.
+
+    A comment waits until its batch is ready or its route stops refusing, and the settings can change in that
+    time (a path given its own route, a repo's route renamed, a document linked by someone else). Sending by the
+    arrival route sent such a comment to wherever the document USED to go, either a route the notifier now refuses,
+    so it reached the fallback route if any, or a route that still exists but no longer owns the document, with
+    nothing to show it went to the wrong place. A document no configured repo holds any more keeps the route it
+    arrived with, so its comments are still sent somewhere rather than dropped."""
+    out, now = [], {}
+    for r in rows:
+        d = dict(r)
+        doc = d["document_id"]
+        if doc not in now:
+            now[doc] = route_of(doc)
+        d["route_at_arrival"] = d["route"]
+        d["route"] = now[doc] or d["route"]
+        out.append(d)
+    return out
+
+
 class Inbox:
     def __init__(self, cfg: Config, outline: Outline, store: Store):
         self.cfg, self.o, self.s = cfg, outline, store
@@ -104,13 +138,12 @@ class Inbox:
 
     # ---- recording
     def route_of(self, document_id: str) -> str | None:
-        """Where a document's comments go: the route `routes` names for its path, else whoever last
-        linked it (recorded by `margin link`), else the repo's route."""
-        row = self.s.doc_by_id(document_id)
-        repo = self.repos.get(row["repo"]) if row else None
-        if repo is None:
-            return None
-        return repo.named_route(row["path"]) or self.s.get(f"author:{document_id}") or repo.route
+        """Where a document's comments go now (route_for)."""
+        return route_for(self.repos, self.s, document_id)
+
+    def pending_now(self) -> list[dict]:
+        """The waiting comments, each with the route the settings give it now (routed_now)."""
+        return routed_now(self.s.pending(), self.route_of)
 
     def picture_of(self, document_id: str, comment_id: str) -> str | None:
         """The picture a comment is attached to, by its caption, or None. A comment on a picture has
@@ -343,7 +376,7 @@ class Inbox:
         now = time.time() if now is None else now
         sent = []
         with self.lock:
-            due = batch.ready(self.s.pending(), now, self.cfg.quiet_seconds, self.cfg.cap_seconds)
+            due = batch.ready(self.pending_now(), now, self.cfg.quiet_seconds, self.cfg.cap_seconds)
         for route, rows in due.items():
             held = self.held.get(route)
             if held and now < held[0]:
