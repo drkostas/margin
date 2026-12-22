@@ -8,8 +8,6 @@ import http.server
 import os
 import shutil
 import socket
-import threading
-import time
 import urllib.error
 
 import pytest
@@ -189,14 +187,19 @@ def test_any_command_ends_with_one_line(tmp_path, monkeypatch, capsys, fault, wo
 
 
 # ---- the port of margin serve
-def test_serve_waits_for_a_port_the_process_before_it_still_holds():
+def test_serve_waits_for_a_port_the_process_before_it_still_holds(monkeypatch):
     held = socket.create_server(("127.0.0.1", 0))
     port = held.getsockname()[1]
-    threading.Timer(0.3, held.close).start()
-    began = time.monotonic()
+    slept = []
+
+    def sleep(s):                       # the process before it closes the port during the second pause
+        slept.append(s)
+        if len(slept) == 2:
+            held.close()
+    monkeypatch.setattr("margin.inbox.time.sleep", sleep)
     got = listener("127.0.0.1", port, http.server.BaseHTTPRequestHandler, wait_s=20)
     got.server_close()
-    assert got.server_port == port and time.monotonic() - began >= 0.25
+    assert got.server_port == port and slept == [1.0, 1.0]
 
 
 def test_a_port_held_past_the_wait_names_who_holds_it():
@@ -209,8 +212,9 @@ def test_a_port_held_past_the_wait_names_who_holds_it():
     assert f"(pid {os.getpid()})" in said if shutil.which("lsof") else said.endswith("a program lsof did not name")
 
 
-def test_an_address_that_is_not_this_machines_is_not_waited_for():
-    began = time.monotonic()
+def test_an_address_that_is_not_this_machines_is_not_waited_for(monkeypatch):
+    slept = []
+    monkeypatch.setattr("margin.inbox.time.sleep", slept.append)
     with pytest.raises(OSError):
         listener("192.0.2.1", 0, http.server.BaseHTTPRequestHandler, wait_s=20)
-    assert time.monotonic() - began < 10
+    assert slept == []

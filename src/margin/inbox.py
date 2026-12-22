@@ -444,18 +444,20 @@ PORT_WAIT_S = 30.0
 
 def listener(host: str, port: int, handler, wait_s: float = PORT_WAIT_S) -> ThreadingHTTPServer:
     """The server on its port, once the port is free. Past `wait_s` it ends with one line that names the program
-    holding the port, as lsof reads it."""
-    end = time.monotonic() + wait_s
+    holding the port, as lsof reads it. It counts the seconds it slept, so no clock decides when it ends."""
+    pause = min(1.0, max(0.01, wait_s / 10))
+    slept = 0.0
     while True:
         try:
             return ThreadingHTTPServer((host, port), handler)
         except OSError as e:
             if e.errno != errno.EADDRINUSE:
                 raise
-            if time.monotonic() >= end:
+            if slept >= wait_s:
                 raise SystemExit(f"margin did not start: {host}:{port} was still held after {wait_s:g} s, by "
                                  f"{port_holder(port)}") from None
-        time.sleep(min(1.0, max(0.01, wait_s / 10)))
+        time.sleep(pause)
+        slept += pause
 
 
 def port_holder(port: int) -> str:
