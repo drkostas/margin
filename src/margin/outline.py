@@ -23,6 +23,26 @@ class OutlineError(Exception):
         self.method, self.status, self.code, self.message = method, status, code, message
 
 
+class NoAnswer(Exception):
+    """A request was sent and no answer came back, so whether Outline carried it out is not known. It is a class
+    of its own because an OSError is also what a file that cannot be read raises."""
+
+    def __init__(self, cause: BaseException):
+        super().__init__(str(cause) or type(cause).__name__)
+
+
+#: what a call raises when Outline could not be reached. Every other fault of a request is an OutlineError, which
+#: Outline itself answered
+UNREACHABLE = (urllib.error.URLError, NoAnswer)
+
+
+def unreachable(e: BaseException) -> str:
+    """One clause on such a failure, with what is known of the last request."""
+    if isinstance(e, NoAnswer):
+        return f"Outline did not answer ({e}), so whether it carried out the last request is not known"
+    return f"Outline could not be reached ({getattr(e, 'reason', e)}), so the last request was not sent"
+
+
 def pin_host(host: str, ip: str) -> None:
     """Resolve `host` to `ip` for this process. TLS still checks the certificate against `host`.
 
@@ -38,6 +58,8 @@ def pin_host(host: str, ip: str) -> None:
 
 #: what a proxy answers while Outline itself is down or restarting: worth waiting for, not a fault
 GATEWAY = (502, 503, 504)
+#: how the methods end that only read, so sending one twice changes nothing
+READS = (".info", ".list")
 
 
 class Outline:
@@ -76,7 +98,8 @@ class Outline:
 
     def _open(self, req: urllib.request.Request):
         """Send `req` on this thread's kept connection, and answer as urlopen does: a readable answer, an
-        HTTPError for a status of 400 or more, a URLError when the request could not be sent. A kept
+        HTTPError for a status of 400 or more, a URLError when the request could not be sent, a NoAnswer
+        when it was sent and nothing came back. A kept
         connection the server had already closed is retried once on a new one. Nothing else is retried
         here, so a request the server may have acted on is never sent twice by this layer."""
         u = urllib.parse.urlsplit(req.full_url)
@@ -94,11 +117,14 @@ class Outline:
             try:
                 r = conn.getresponse()
                 body = r.read()
-            except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError):
+            except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError) as e:
                 self._drop()
                 if reused and attempt == 0:
                     continue        # closed by the server while it sat idle: the request was not read
-                raise
+                raise NoAnswer(e) from e
+            except (http.client.HTTPException, OSError) as e:      # a read that timed out, mostly
+                self._drop()
+                raise NoAnswer(e) from e
             except BaseException:
                 self._drop()
                 raise
@@ -135,8 +161,9 @@ class Outline:
                     time.sleep(2 ** attempt)
                     continue
                 raise OutlineError(method, e.code, j.get("error", ""), j.get("message", raw[:200]))
-            except urllib.error.URLError:
-                if attempt < retries:
+            except UNREACHABLE as e:
+                # one that was sent may have been carried out, so only a read is sent again
+                if attempt < retries and (not isinstance(e, NoAnswer) or method.endswith(READS)):
                     time.sleep(2 ** attempt)
                     continue
                 raise
@@ -170,7 +197,7 @@ class Outline:
         while True:
             try:
                 return self.me()
-            except (OutlineError, urllib.error.URLError) as e:
+            except (OutlineError, *UNREACHABLE) as e:
                 if isinstance(e, OutlineError) and e.status not in GATEWAY:
                     raise
                 if time.monotonic() >= deadline:
@@ -230,7 +257,7 @@ class Outline:
         return self.data("documents.update", {"id": doc_id, "title": title})
 
     # ---- attachments
-    def upload(self, name: str, content_type: str, data: bytes, document_id: str) -> str:
+    def upload(self, name: str, content_type: str, data: bytes, document_id: str, retries: int = 3) -> str:
         """Upload a file as an attachment of `document_id` and return the address a document uses
         for it (`/api/attachments.redirect?id=...`).
 
@@ -255,11 +282,19 @@ class Outline:
         if own:
             headers["Authorization"] = f"Bearer {self.api_key}"
         req = urllib.request.Request(up, b"".join(parts), headers)
-        try:
-            with urllib.request.urlopen(req, timeout=max(self.timeout, 120)) as r:
-                r.read()
-        except urllib.error.HTTPError as e:
-            raise OutlineError("upload", e.code, "", e.read().decode(errors="replace")[:200])
+        for attempt in range(retries + 1):
+            try:
+                with urllib.request.urlopen(req, timeout=max(self.timeout, 120)) as r:
+                    r.read()
+                break
+            except urllib.error.HTTPError as e:
+                raise OutlineError("upload", e.code, "", e.read().decode(errors="replace")[:200])
+            except urllib.error.URLError:           # not sent, so it is sent again, as call does
+                if attempt == retries:
+                    raise
+                time.sleep(2 ** attempt)
+            except (http.client.HTTPException, OSError) as e:
+                raise NoAnswer(e) from e
         return d["attachment"]["url"]
 
     def documents(self, collection_id: str | None = None, limit: int = 10):

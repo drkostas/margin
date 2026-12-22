@@ -10,9 +10,11 @@ a whole thread while the agent never wakes itself.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
 import json
+import shutil
 import subprocess
 import sys
 import threading
@@ -436,6 +438,39 @@ class Inbox:
         return p.returncode == 0
 
 
+#: how long serve waits for its port: at a restart the process before it may still be closing
+PORT_WAIT_S = 30.0
+
+
+def listener(host: str, port: int, handler, wait_s: float = PORT_WAIT_S) -> ThreadingHTTPServer:
+    """The server on its port, once the port is free. Past `wait_s` it ends with one line that names the program
+    holding the port, as lsof reads it. It counts the seconds it slept, so no clock decides when it ends."""
+    pause = min(1.0, max(0.01, wait_s / 10))
+    slept = 0.0
+    while True:
+        try:
+            return ThreadingHTTPServer((host, port), handler)
+        except OSError as e:
+            if e.errno != errno.EADDRINUSE:
+                raise
+            if slept >= wait_s:
+                raise SystemExit(f"margin did not start: {host}:{port} was still held after {wait_s:g} s, by "
+                                 f"{port_holder(port)}") from None
+        time.sleep(pause)
+        slept += pause
+
+
+def port_holder(port: int) -> str:
+    """The program and pid that listen on a port, or that lsof could not say."""
+    lsof = shutil.which("lsof") or "/usr/sbin/lsof"
+    try:
+        said = subprocess.run([lsof, "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpc"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        said = ""
+    got = {line[0]: line[1:] for line in said.splitlines() if line}
+    return f"{got['c']} (pid {got['p']})" if {"c", "p"} <= set(got) else "a program lsof did not name"
+
+
 def serve(inbox: Inbox, sync_pass=None, sync_every: float = 60.0) -> None:
     """Run the webhook receiver, then loop: deliver ready batches, poll, and sync."""
     host, port = inbox.cfg.listen.rsplit(":", 1)
@@ -469,7 +504,7 @@ def serve(inbox: Inbox, sync_pass=None, sync_every: float = 60.0) -> None:
         def log_message(self, *a):
             pass
 
-    httpd = ThreadingHTTPServer((host, int(port)), Handler)
+    httpd = listener(host, int(port), Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     log(f"margin listening on {inbox.cfg.listen}")
     last_poll = last_sync = 0.0

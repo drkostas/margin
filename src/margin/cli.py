@@ -21,7 +21,7 @@ import time
 from . import batch
 from .config import DEFAULT_PATH, load, locate
 from .inbox import EVENTS, Inbox, log, route_for, routed_now, serve
-from .outline import Outline, comment_text, pin_host
+from .outline import UNREACHABLE, Outline, comment_text, pin_host, unreachable
 from .store import Store
 from .sync import Syncer
 
@@ -54,6 +54,15 @@ def thread_of(o: Outline, comment_id: str) -> tuple[dict, list[dict]]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run one command. An Outline that cannot be reached is one line and exit 1, never a traceback."""
+    try:
+        return run(argv)
+    except UNREACHABLE as e:
+        print(f"margin stopped: {unreachable(e)}.", file=sys.stderr)
+        return 1
+
+
+def run(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="margin", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default=str(DEFAULT_PATH))
@@ -275,6 +284,9 @@ def main(argv: list[str] | None = None) -> int:
                     bad = 1
                 elif status == "too-big":
                     print(f"not published: {name}/{rel} is too-big ({detail}).", file=sys.stderr)
+                    bad = 1
+                elif status == "unreachable":
+                    print(f"not published: {name}/{rel}. {detail[0].upper()}{detail[1:]}. Link it again.", file=sys.stderr)
                     bad = 1
                 elif status == "error":
                     print(f"not published: {name}/{rel}, Outline refused it ({detail}).", file=sys.stderr)
