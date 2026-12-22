@@ -25,7 +25,7 @@ from pathlib import Path, PurePosixPath
 
 from . import images
 from .config import ALWAYS_EXCLUDE, Repo
-from .outline import Outline, OutlineError
+from .outline import UNREACHABLE, Outline, OutlineError, unreachable
 from .patches import CannotPatch, adopt, apply, plan, spelled_alike
 from .store import Store, repo_lock
 
@@ -324,7 +324,9 @@ class Syncer:
                        ) -> list[tuple[str, dict, str, str]]:
         """`publish`, with each file's sync status after it ("ok", "conflict", "cannot-patch",
         "drift", "outline-edited", ...) and its detail. Only "ok" means the document now says
-        what the file says; anything else means the link points at an older or different text."""
+        what the file says; anything else means the link points at an older or different text.
+        When Outline cannot be reached, the file at hand is "unreachable" and so is each file after it, which is
+        not tried: every try waits for its own timeout, and the files before it still get their links."""
         out = []
         with repo_lock(self.s, self.repo.name):
             if root is not None and Path(root).resolve() != self.repo.path.resolve():
@@ -338,23 +340,35 @@ class Syncer:
                 wanted.update("/".join(parts[:d]) for d in range(1, len(parts)))
                 parent, name = rel.rpartition("/")[0], rel.rpartition("/")[2]
                 wanted.add(parent if parent and name.lower() == "readme.md" else rel)
-            done, errors = set(), {}
-            for key, src in tree(files(self.repo)):
-                if key in wanted:
+            errors, down = {}, {}
+            todo = [(key, src) for key, src in tree(files(self.repo)) if key in wanted]
+            done = {key for key, _ in todo}
+            todo += [(key, None) for key in sorted((wanted - done) & set(self.pins()))   # only in a worktree so far
+                     if self.source(key, None) is not None]
+            for key, src in todo:
+                if down:
+                    down[key] = "not tried after that, so its document is as it was"
+                    continue
+                try:
                     errors.update(self._one_or_error(key, src))
-                    done.add(key)
-            for key in sorted((wanted - done) & set(self.pins())):   # only in a worktree so far
-                if self.source(key, None) is not None:
-                    errors.update(self._one_or_error(key, None))
+                except UNREACHABLE as e:
+                    down[key] = unreachable(e)
             for rel in rels:
                 parent, name = rel.rpartition("/")[0], rel.rpartition("/")[2]
                 key = parent if parent and name.lower() == "readme.md" else rel
                 row = self.s.doc(self.repo.name, key)
-                if key in errors:
-                    out.append((rel, self.o.document(row["doc_id"]) if row else None, "error", errors[key]))
+                if key in down:
+                    out.append((rel, None, "unreachable", down[key]))
                 elif row:
-                    out.append((rel, self.o.document(row["doc_id"]), row["status"] or "ok",
-                                row["detail"] or ""))
+                    try:
+                        d = self.o.document(row["doc_id"])
+                    except UNREACHABLE as e:
+                        out.append((rel, None, "unreachable", unreachable(e)))
+                        continue
+                    out.append((rel, d, "error", errors[key]) if key in errors else
+                               (rel, d, row["status"] or "ok", row["detail"] or ""))
+                elif key in errors:
+                    out.append((rel, None, "error", errors[key]))
                 elif self.s.get(f"too-big:{self.repo.name}:{key}") is not None:
                     out.append((rel, None, "too-big", "the file is over Outline's limit of "
                                 f"{MAX_TEXT:,} characters, so no document was made. Split it into smaller files"))
