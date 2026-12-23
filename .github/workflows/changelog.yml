@@ -1,0 +1,18 @@
+name: Changelog
+# A change says what it does in a file of its own in changelog.d, so two open pull requests never write the same line of
+# CHANGELOG.md. The check is claude-ops changelog-files, pinned to the commit it was read at.
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  changelog:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install "claude-ops @ git+https://github.com/drkostas/claude-ops@7bd7f8dd1e17377d113c37216db8c497e515dbe1"
+      - run: claude-ops changelog-files "origin/$GITHUB_BASE_REF"

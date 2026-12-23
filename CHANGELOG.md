@@ -1,5 +1,7 @@
 # Changelog
 
+<!-- towncrier release notes start -->
+
 ## Unreleased
 
 - An Outline that cannot be reached no longer ends a command with a traceback. `margin link` prints the link of every file it did publish and one line for each file it did not, which says whether the last request was sent, and it does not try the files after the first one that failed, since each try waits for its own timeout. Every other command ends with one line and exit 1. A request that was sent and not answered used to be raised at once. A read is now sent again, and a write is not, because Outline may have carried it out. The upload of a picture is sent again when it could not be sent at all, as every other request already was. `margin serve` waits for an Outline that takes a request and does not answer it as it waits for one that is down.
