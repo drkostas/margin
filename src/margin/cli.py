@@ -27,10 +27,10 @@ from .sync import Syncer
 
 
 def connect(cfg):
-    if cfg.pin_ip_command:
+    if cfg.pin_ip_command and not cfg.api_url:
         from urllib.parse import urlparse
         pin_host(urlparse(cfg.url).hostname, cfg.run(cfg.pin_ip_command).split()[0])
-    return Outline(cfg.url, cfg.api_key())
+    return Outline(cfg.api_url or cfg.url, cfg.api_key(), public_url=cfg.url)
 
 
 def ensure_webhook(cfg, o: Outline) -> str:
@@ -40,7 +40,7 @@ def ensure_webhook(cfg, o: Outline) -> str:
         return "no webhook configured; the catch-up poll is the only path"
     if not cfg.admin_key_command:
         return "no admin_key_command; create the webhook once as an admin (margin webhook)"
-    admin = Outline(cfg.url, cfg.run(cfg.admin_key_command))
+    admin = Outline(cfg.api_url or cfg.url, cfg.run(cfg.admin_key_command), public_url=cfg.url)
     w = admin.ensure_webhook("margin", cfg.webhook_url, cfg.secret(), EVENTS)
     return f"webhook {w['id']} -> {w['url']} ({', '.join(w.get('events') or [])})"
 
