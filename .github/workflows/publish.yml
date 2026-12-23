@@ -17,6 +17,9 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+      # a version is not published while a change still waits in changelog.d
+      - run: pip install "claude-ops @ git+https://github.com/drkostas/claude-ops@7bd7f8dd1e17377d113c37216db8c497e515dbe1"
+      - run: claude-ops changelog-files --tag
       - run: pip install build pytest && pip install -e .
       - run: pytest -q
       - run: python -m build
