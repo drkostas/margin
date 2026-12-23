@@ -142,3 +142,27 @@ def test_a_comment_on_a_picture_names_the_picture(tmp_path):
     assert inbox.picture_of("d1", "c-pic") == "the picture Bedroom TV"
     assert inbox.picture_of("d1", "c-noalt") == "the picture Robot"      # no caption: its heading
     assert inbox.picture_of("d1", "c-text") is None                      # not on a picture
+
+
+def test_the_calls_may_go_to_another_address_than_the_links(tmp_path, monkeypatch):
+    """An Outline on this machine behind a proxy: the calls take the inner address (api_url), every link
+    stays the public one, and nothing is pinned, since the public name is not asked for."""
+    from margin import cli
+    from margin.config import load
+    pinned = []
+    monkeypatch.setattr(cli, "pin_host", lambda host, ip: pinned.append((host, ip)))
+    text = """[outline]
+url = "https://docs.example.com"
+api_key_command = ["echo", "k"]
+pin_ip_command = ["echo", "192.0.2.7"]
+"""
+    f = tmp_path / "config.toml"
+    f.write_text(text)
+    o = cli.connect(load(f))
+    assert (o.url, o.public_url) == ("https://docs.example.com", "https://docs.example.com")
+    assert pinned == [("docs.example.com", "192.0.2.7")]
+    f.write_text(text + 'api_url = "http://127.0.0.1:3100"\n')
+    cfg = load(f)
+    o = cli.connect(cfg)
+    assert (o.url, o.public_url, cfg.url) == ("http://127.0.0.1:3100", "https://docs.example.com", "https://docs.example.com")
+    assert len(pinned) == 1

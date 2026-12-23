@@ -68,8 +68,10 @@ class Outline:
     #: than found closed in the middle of a request.
     REUSE_SECONDS = 2.0
 
-    def __init__(self, url: str, api_key: str, timeout: float = 30.0):
+    def __init__(self, url: str, api_key: str, timeout: float = 30.0, public_url: str | None = None):
         self.url = url.rstrip("/")
+        #: the address Outline calls itself by, when the calls go to it by another one (api_url)
+        self.public_url = (public_url or url).rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
         self._me: dict | None = None
@@ -269,8 +271,12 @@ class Outline:
                                              "size": len(data), "documentId": document_id,
                                              "preset": "documentAttachment"})
         up = d["uploadUrl"]
-        own = up.startswith("/") or up.startswith(self.url + "/")
-        if up.startswith("/"):
+        for base in (self.url, self.public_url):    # its own files.create, by whichever address it says
+            if up.startswith(base + "/"):
+                up = up[len(base):]
+                break
+        own = up.startswith("/")
+        if own:
             up = self.url + up
         b = "----margin" + uuid.uuid4().hex
         parts = [f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()

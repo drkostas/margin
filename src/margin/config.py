@@ -5,6 +5,9 @@
     api_key_command = ["security", "find-generic-password", "-s", "outline-api-key", "-w"]
     pin_ip_command = ["tailscale", "ip", "-4"]      # optional: resolve the url's host to this IP
     admin_key_command = [...]   # optional: an admin's key, used ONLY to create the webhook
+    api_url = "http://127.0.0.1:3100"               # optional: where margin itself sends its calls,
+                                                    # default url. For an Outline on this machine,
+                                                    # behind a proxy. Links still use url.
     mcp_url = "http://127.0.0.1:3100/mcp"           # optional: Outline's MCP, default <url>/mcp
 
     [intake]
@@ -106,6 +109,7 @@ class Config:
     notify_fallback: str | None = None
     walk_seconds: float = 900.0
     slow_walk_seconds: float = 5.0
+    api_url: str | None = None
 
     def run(self, argv: list[str]) -> str:
         return subprocess.check_output(argv, text=True).strip()
@@ -157,7 +161,8 @@ def load(path: Path = DEFAULT_PATH) -> Config:
         mcp_url=o.get("mcp_url"), repos=repos, author_command=n.get("author_command"),
         state=Path(raw.get("state", DEFAULT_STATE)).expanduser(),
         notify_fallback=n.get("fallback_route") or None,
-        walk_seconds=float(y.get("walk_seconds", 900)), slow_walk_seconds=float(y.get("slow_walk_seconds", 5)))
+        walk_seconds=float(y.get("walk_seconds", 900)), slow_walk_seconds=float(y.get("slow_walk_seconds", 5)),
+        api_url=o.get("api_url") or None)
 
 
 def locate(cfg: Config, file: Path) -> tuple[Repo, str, Path] | None:

@@ -1,0 +1,1 @@
+`api_url` in `[outline]` names another address for margin's own calls, for an Outline that runs on the same machine behind a proxy. The calls then skip the proxy and its TLS, which on a very busy machine could time out for hours while other devices reached Outline without trouble. Links and `margin setup-claude` still use `url`.

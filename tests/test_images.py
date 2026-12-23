@@ -119,3 +119,19 @@ def test_the_key_goes_only_to_outlines_own_upload_address(monkeypatch):
         assert o.upload("a.png", "image/png", PNG, "d1") == "/api/attachments.redirect?id=z"
     assert sent == [("https://docs.example.org/api/files.create", "Bearer k-123"),
                     ("https://bucket.storage.example.com/upload?sig=1", None)]
+
+
+def test_the_key_goes_with_an_upload_to_outline_by_either_of_its_addresses(monkeypatch):
+    """The calls may go to Outline by another address than the one it calls itself by (api_url). An
+    upload it answers with its own public address is sent where the calls go, with the key. An address
+    that only begins like it belongs to somebody else and never gets the key."""
+    sent = []
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: (
+        sent.append((req.full_url, req.get_header("Authorization"))), io.BytesIO(b"{}"))[1])
+    o = Outline("http://127.0.0.1:3100", "k-123", public_url="https://docs.example.org/")
+    for up in ("/api/files.create", "http://127.0.0.1:3100/api/files.create",
+               "https://docs.example.org/api/files.create", "https://docs.example.org.evil.example/api/files.create"):
+        monkeypatch.setattr(o, "data", lambda m, b=None, up=up: {"uploadUrl": up, "attachment": {"url": "/z"}})
+        o.upload("a.png", "image/png", PNG, "d1")
+    assert sent == [("http://127.0.0.1:3100/api/files.create", "Bearer k-123")] * 3 + [
+        ("https://docs.example.org.evil.example/api/files.create", None)]

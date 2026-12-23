@@ -30,6 +30,7 @@ margin reads `~/.config/margin/config.toml`. Secrets are never written in it. Ea
 url = "https://docs.example.com"
 api_key_command = ["pass", "outline/agent-api-key"]      # the agent's key, a normal member
 admin_key_command = ["pass", "outline/admin-api-key"]    # used only to create the webhook
+api_url = "http://127.0.0.1:3100"                        # optional: where margin sends its calls, when Outline runs on this machine. Links use url.
 
 [intake]
 listen = "127.0.0.1:8771"
