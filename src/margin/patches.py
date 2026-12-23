@@ -76,6 +76,23 @@ def apply(text: str, patches: list[Patch]) -> str:
     return text
 
 
+def standing(before: str, now: str, target: str) -> str:
+    """What is on a document that could not be made to say `target`, in words a person reads: none of the change,
+    part of it with how many lines still differ and where the first one is, or all of it. `before` is its text before
+    the change was sent. Spacing and Outline's own spellings are no difference."""
+    a, b = ([spelled(x.rstrip()) for x in t.strip().split("\n") if x.strip()] for t in (now, target))
+    left = [op for op in SequenceMatcher(None, a, b, autojunk=False).get_opcodes() if op[0] != "equal"]
+    if not left:
+        return "The document has the file's text"
+    if now == before:
+        return "The document is as it was before: none of this change is on it"
+    _, i1, _, j1, j2 = left[0]
+    at = b[j1] if j2 > j1 else a[i1]
+    n = sum(max(op[2] - op[1], op[4] - op[3]) for op in left)
+    return (f"The document has part of this change: {n} {'line still differs' if n == 1 else 'lines still differ'} "
+            f"from the file, the first at {at[:60]!r}")
+
+
 def _only_at(lines: list[str], lo: int, find: str) -> bool:
     """`find` occurs exactly once in the joined lines, starting at line `lo`. Overlapping matches
     count, because Outline replaces the first occurrence wherever it starts."""
@@ -84,7 +101,19 @@ def _only_at(lines: list[str], lo: int, find: str) -> bool:
     return joined.find(find) == at and joined.find(find, at + 1) == -1
 
 
-_TOKEN = re.compile(r"\s+|\w+|[^\w\s]")
+#: what stands between the brackets of a picture or a link: the address, and a title or size after it
+_INSIDE = r"""\((?:<[^<>\n]*>|[^()\s<>]|\([^()\s<>]*\))*(?:\s+"[^"\n]*")?\s*\)"""
+
+#: a picture, whole
+PICTURE = re.compile(r"!\[(?:\\.|[^\]\\\n])*\]" + _INSIDE)
+
+#: ⛔ AN ADDRESS IS ONE UNIT. Read as words, `/f?id=r3-92c4` becoming `/f?id=r4-92c4` was the patch `r3` to `r4`, and
+#: Outline takes no part of an address inside a picture. Where the part starts decides what it does: a 500 ("reading
+#: 'nodeSize'"), or the old picture stays, the part is written as words after it and the patch is reported as saved.
+#: So a picture, the end of a link (`](address)`) and a bare address are each one token.
+ADDRESS = re.compile(PICTURE.pattern + r"|\]" + _INSIDE + r"|<https?://[^<>\s]+>|https?://[^\s<>()\[\]\"]+")
+
+_TOKEN = re.compile(ADDRESS.pattern + r"|\s+|\w+|[^\w\s]")
 
 
 def _offsets(tokens: list[str]) -> list[int]:
@@ -153,6 +182,8 @@ def _words(lines: list[str], i: int, new: str) -> list[Patch] | None:
         repl = "".join(old_t[left:s1]) + "".join(new_t[t1:t2]) + "".join(old_t[s2:right])
         if _cuts_markup(find) or _cuts_markup(repl):
             return None           # the whole line, so Outline reads both halves of every marker
+        if PICTURE.search(find) or PICTURE.search(repl):
+            return None           # the whole line: a second picture patched alone is added after the old one
         lines[i] = lines[i][:at[left]] + repl + lines[i][at[right]:]
         out.append((find, repl))
         old_t = old_t[:s1] + new_t[t1:t2] + old_t[s2:]   # right of here now reads as the target

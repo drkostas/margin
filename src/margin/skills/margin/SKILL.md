@@ -48,8 +48,9 @@ prints in your reply to the person**, so they can open each document you wrote o
 links margin printed. Never build an Outline address yourself. If margin prints "not published",
 tell the person which file and why, and fix it (move the file into a published repository, or ask
 for the repository to be added to the configuration). "not published: ... is conflict" (or
-`cannot-patch`, `drift`, `outline-edited`) means the document still has an older text, and `margin
-link` exits non-zero: the document is not published until the conflict is settled (below).
+`cannot-patch`, `drift`, `outline-edited`) means the document does not say what the file says. The
+message tells what is on it now (none of the change, or part of it and where it still differs), and
+`margin link` exits non-zero: the document is not published until that is settled (below).
 
 To show a picture, save it next to the document (for example in a `shots/` folder beside it) and
 refer to it by a relative path, `![What it shows](shots/name.png)`. margin uploads it to the

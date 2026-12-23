@@ -1,0 +1,1 @@
+An error from Outline on one piece of a change no longer stops the other pieces, and `margin link` says what is on the document now (none of the change, or part of it and where it still differs) instead of always "still has the older text".

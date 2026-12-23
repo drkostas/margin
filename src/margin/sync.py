@@ -26,7 +26,7 @@ from pathlib import Path, PurePosixPath
 from . import images
 from .config import ALWAYS_EXCLUDE, Repo
 from .outline import UNREACHABLE, Outline, OutlineError, unreachable
-from .patches import CannotPatch, adopt, apply, plan, spelled_alike
+from .patches import CannotPatch, adopt, apply, plan, spelled_alike, standing
 from .store import Store, repo_lock
 
 
@@ -46,6 +46,12 @@ def loose(text: str) -> str:
     between two list items splits the list in two, so the words match while the newlines do not."""
     import re
     return re.sub(r"\n+", "\n", re.sub(r"[ \t]+\n", "\n", text)).strip()
+
+
+def same_text(a: str, b: str) -> bool:
+    """Whether two texts differ only in spacing (`loose`) and in Outline's own spellings (`spelled_alike`), either or
+    both: items added to a list leave a blank line in it, on a page where a patch also wrote a space before a picture."""
+    return spelled_alike(loose(a), loose(b))
 
 
 def _epoch(stamp: str | None) -> float:
@@ -236,6 +242,11 @@ def under_limit(hunks: list[tuple[str, str]], size: int, limit: int | None = Non
     return hunks
 
 
+#: the answers that are about the piece sent and not about Outline or the key: it is not valid (400), or
+#: Outline failed on it (500). One is set aside and the other pieces go on (Syncer.converge).
+PIECE_REFUSED = (400, 500)
+
+
 class Syncer:
     def __init__(self, outline: Outline, store: Store, repo: Repo, full: bool = False, walk: bool = True,
                  slow_walk_seconds: float = 5.0):
@@ -245,6 +256,8 @@ class Syncer:
         self.walk = walk
         self.slow_walk_seconds = slow_walk_seconds
         self._collection: str | None = None
+        #: each document this syncer began to change: its text before, and the text it should have
+        self._sent: dict[str, tuple[str, str]] = {}
 
     # ---- the collection and the scratch draft
     @property
@@ -365,7 +378,11 @@ class Syncer:
                     except UNREACHABLE as e:
                         out.append((rel, None, "unreachable", unreachable(e)))
                         continue
-                    out.append((rel, d, "error", errors[key]) if key in errors else
+                    # an error can come after some pieces are on the page, so what it has now is read, not assumed
+                    before, target = self._sent.get(key, (d["text"], None))
+                    page = ("The document is as it was before: nothing was sent" if target is None else
+                            standing(before, d["text"], target))
+                    out.append((rel, d, "error", f"{errors[key]}. {page}") if key in errors else
                                (rel, d, row["status"] or "ok", row["detail"] or ""))
                 elif key in errors:
                     out.append((rel, None, "error", errors[key]))
@@ -591,13 +608,25 @@ class Syncer:
                 results.append(Result(row["path"], "missing-file"))
         return results
 
+    def _send(self, send, doc_id: str, *piece: str) -> tuple[str, OutlineError | None]:
+        """Send one piece of a change. The document's text after it, and Outline's refusal when it refused this
+        piece, read back because a 500 does not say whether the piece was saved. An answer about anything else (the
+        key, the rate, an Outline that is not up) is raised, since the next piece would only get it again."""
+        try:
+            return send(doc_id, *piece)["text"], None
+        except OutlineError as e:
+            if e.status not in PIECE_REFUSED:
+                raise
+            return self.o.document(doc_id)["text"], e
+
     def converge(self, doc_id: str, current: str, target: str, tries: int = 4) -> None:
         """Patch until Outline's text is the target. Every patch's result is checked against what
         it should have produced; on a difference, re-plan from what Outline really has, with
         patches that cross one more block boundary."""
+        refusal: OutlineError | None = None
         if target.startswith(current) and target[len(current):].startswith("\n\n"):
             # only new blocks at the end: append them, which leaves every existing block alone
-            current = self.o.append(doc_id, target[len(current):])["text"]
+            current, refusal = self._send(self.o.append, doc_id, target[len(current):])
             if spelled_alike(current, target):
                 return
         # ⚠️ ONE HUNK OUTLINE WILL NOT TAKE MUST NOT STOP THE OTHERS (2026-10-12). Outline keeps an
@@ -606,7 +635,11 @@ class Syncer:
         # (a report's intro, its title) never landed. A hunk whose result differs from what it
         # should have produced is set aside, and the rest are re-planned from what Outline has;
         # only when nothing else is left do the hunks widen across more block boundaries.
+        # ⛔ AND A HUNK OUTLINE ANSWERS WITH AN ERROR IS SET ASIDE THE SAME WAY. The rule above read only the text
+        # that came back, so an exception (a 500 on a part of a picture's address) still ended the pass, with the
+        # hunks below it on the page and the ones above it not, on every pass.
         failed: set = set()
+        stuck = "Outline's text still differs from the file after widening"
         widen = 0
         budget = 2 * len(plan(current, target, 0)) + 4 * tries
         # ⭐ OUTLINE SPELLS SOME TEXT TWO WAYS (2026-10-16). Saved whole, two literal asterisks are `\**`
@@ -616,8 +649,12 @@ class Syncer:
         # cannot-patch, retried on every pass. Lines spelled alike keep Outline's own spelling
         # (patches.adopt), and a result spelled alike counts as the one expected.
         while budget > 0 and not spelled_alike(current, target):
-            hunks = under_limit([h for h in plan(current, adopt(current, target), widen) if h not in failed],
-                                len(current))
+            try:
+                planned = plan(current, adopt(current, target), widen)
+            except CannotPatch as e:
+                stuck = str(e)       # it cannot be planned any wider; what was refused is still the reason
+                break
+            hunks = under_limit([h for h in planned if h not in failed], len(current))
             if not hunks:
                 if widen + 1 >= tries:
                     break
@@ -630,13 +667,14 @@ class Syncer:
                     # again from what Outline has. It used to end the pass with "find text not present"
                     break
                 expected = apply(current, [(find, repl)])
-                current = self.o.patch(doc_id, find, repl)["text"]
+                current, refused = self._send(self.o.patch, doc_id, find, repl)
+                refusal = refused or refusal
                 if current != expected:
                     if not spelled_alike(current, expected):
                         failed.add((find, repl))
                     break
-        if not spelled_alike(current, target) and loose(current) != loose(target):
-            raise CannotPatch("Outline's text still differs from the file after widening")
+        if not same_text(current, target):
+            raise CannotPatch(f"Outline refused a piece of it: {refusal}" if refusal else stuck) from refusal
 
     def people_since(self, row, doc: dict, me: str | None = None) -> set[str]:
         """Who other than margin's own account has written the document since margin last did. When
@@ -708,6 +746,7 @@ class Syncer:
         return row["doc_id"] if row else None
 
     def one(self, key: str, src: str | None) -> Result:
+        self._sent.pop(key, None)
         src = self.source(key, src)
         name = PurePosixPath(key).name
         fallback = name[:-3] if name.lower().endswith(".md") else name
@@ -820,6 +859,7 @@ class Syncer:
 
         body = self.resolve(body, base, row["doc_id"])
         target = self.canonical(body)
+        self._sent[key] = (current, target)
         replaced = None
         try:
             if not current.strip():
@@ -842,11 +882,14 @@ class Syncer:
                 # or the next pass reads margin's own edits as someone else's and calls it a conflict
                 # (2026-10-13, a long plan with tables). The file's baseline stays, so it is retried.
                 now = self.o.document(row["doc_id"])
+                if isinstance(e.__cause__, OutlineError) and now["text"] == current:
+                    raise e.__cause__      # it took nothing at all: an error, and the next pass tries again
+                detail = f"{e}. {standing(current, now['text'], target)}"
                 self.s.save_doc(self.repo.name, key, row["doc_id"], row["collection_id"],
-                                row["base_repo"], now["text"], "cannot-patch", str(e),
+                                row["base_repo"], now["text"], "cannot-patch", detail,
                                 updated_at=now.get("updatedAt"))
                 self.s.put(failed_key, ident)          # this version is not sent again (above)
-                return Result(key, "cannot-patch", str(e))
+                return Result(key, "cannot-patch", detail)
         return self._finish(key, row, ident, title, doc["title"], target, replaced)
 
     def _too_big(self, key: str, row, ident: str, size: int) -> Result:
@@ -876,9 +919,11 @@ class Syncer:
             status, detail = "ok", "only blank lines differ from the file"
         elif spelled_alike(after, target):
             status, detail = "ok", "only Outline's spelling of escapes and line breaks differs from the file"
+        elif same_text(after, target):
+            status, detail = "ok", "only blank lines and Outline's spelling differ from the file"
         else:
-            status, detail = ("drift", "after patching, Outline's text differs from the file as "
-                                       "Outline renders it")
+            status, detail = ("drift", "after patching, Outline's text differs from the file as Outline renders it. "
+                              + standing(self._sent.get(key, ("", ""))[0], after, target))
             self.s.put(f"drift:{row['doc_id']}", ident)   # this version is not patched again (above)
         # The file's baseline only moves when Outline really matches it, so a failed pass is
         # retried next time instead of being remembered as done.
