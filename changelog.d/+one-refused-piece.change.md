@@ -1,0 +1,1 @@
+A replaced picture is published. margin patched the address of a picture or a link word by word, and Outline takes no part of an address inside a picture: it answered 500, or it kept the old picture and wrote the new part of the address as words after it. An address is now one unit, and a line with a changed picture is patched whole.

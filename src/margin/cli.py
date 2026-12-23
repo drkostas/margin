@@ -270,17 +270,22 @@ def run(argv: list[str] | None = None) -> int:
                     # nor forces its file over one a person did make (2026-10-16)
                     why = (" Nobody edited it: Outline cannot hold a text that long, so margin sent nothing."
                            if status == "too-big" else
-                           " Outline refused the change, so it still has the older text. The other files are published as usual."
+                           " The other files are published as usual."
                            if status == "error" else
                            " Nobody edited it: margin could not patch it into the file's text. "
                            "`margin accept-file` publishes the file when only margin has edited it."
                            if status in ("cannot-patch", "drift") else
                            " Someone may have edited it in Outline: `margin accept-file` publishes the "
                            "file only if nobody did, and otherwise names who did.")
+                    # ⛔ what is on the page is read, never assumed: it said "still has the older text" of a page
+                    # that already had most of the change. An error, cannot-patch and drift say it in their detail
+                    page = {"too-big": " The document is as it was before.",
+                            "conflict": " The document has the text written in Outline, without this change.",
+                            "outline-edited": " The document has the text written in Outline.",
+                            }.get(status, "")
                     print(f"not published: {name}/{rel} is {status}"
                           + (f" ({detail})" if detail else "")
-                          + f". The document still has the older text: [{d['title']}]"
-                          f"({doc_url(cfg.url, d)}).{why}", file=sys.stderr)
+                          + f".{page} The document: [{d['title']}]({doc_url(cfg.url, d)}).{why}", file=sys.stderr)
                     bad = 1
                 elif status == "too-big":
                     print(f"not published: {name}/{rel} is too-big ({detail}).", file=sys.stderr)
