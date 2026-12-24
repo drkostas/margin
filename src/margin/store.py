@@ -10,6 +10,7 @@ import fcntl
 import sqlite3
 import threading
 import time
+import zlib
 from pathlib import Path
 
 SCHEMA = """
@@ -25,19 +26,38 @@ CREATE TABLE IF NOT EXISTS doc (
   PRIMARY KEY (repo, path)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS doc_by_id ON doc(doc_id);
+-- which documents there are, without their texts: SQLite walks through a row's long texts to reach a column behind
+-- them, so a list of names read the whole file
+CREATE INDEX IF NOT EXISTS doc_names ON doc(repo, path, status, doc_id);
 CREATE TABLE IF NOT EXISTS comment (
   id TEXT PRIMARY KEY, document_id TEXT NOT NULL, parent_id TEXT,
   author_id TEXT, author TEXT, text TEXT, anchor TEXT,
   created_at TEXT NOT NULL, received_at REAL NOT NULL,
   mentions_agent INTEGER NOT NULL DEFAULT 0,
   route TEXT,                                      -- NULL when the document is not one margin syncs
-  via TEXT NOT NULL,                               -- webhook | poll
+  via TEXT NOT NULL,                               -- webhook | poll | folder
   delivered_at REAL, batch_id TEXT,
   resolved_at TEXT,                                -- when the thread was resolved, if it was
   anchor_before TEXT,                              -- the words before the passage in its paragraph
   anchor_lost INTEGER NOT NULL DEFAULT 0           -- 1 when its passage has no mark left in the text
 );
 CREATE INDEX IF NOT EXISTS comment_pending ON comment(route) WHERE delivered_at IS NULL;
+CREATE TABLE IF NOT EXISTS place (                 -- where a comment sits in its file (margin.places)
+  comment_id TEXT PRIMARY KEY,
+  start INTEGER, stop INTEGER,                     -- offsets in the text kv `placed:<document>` names, NULL: not sure
+  words TEXT NOT NULL, before TEXT, after TEXT     -- the passage and its neighbours when it was last sure
+);
+CREATE TABLE IF NOT EXISTS page_text (             -- the last texts of a page that stands in a folder
+  document_id TEXT NOT NULL, sha TEXT NOT NULL, text BLOB NOT NULL, at REAL NOT NULL,
+  PRIMARY KEY (document_id, sha)
+);
+CREATE TABLE IF NOT EXISTS outgoing (              -- what a person wrote in a folder, and whether Outline has it
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL,         -- new | finish | reopen
+  comment_id TEXT NOT NULL, document_id TEXT NOT NULL, folder TEXT NOT NULL,
+  raw TEXT NOT NULL, at REAL NOT NULL,             -- the file as it was written
+  tries INTEGER NOT NULL DEFAULT 0, next_at REAL NOT NULL DEFAULT 0, error TEXT, done_at REAL
+);
+CREATE INDEX IF NOT EXISTS outgoing_unsent ON outgoing(at) WHERE done_at IS NULL;
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
 """
 
@@ -197,6 +217,75 @@ class Store:
     def delivered(self, ids: list[str], batch_id: str):
         self.db.executemany("UPDATE comment SET delivered_at=?, batch_id=? WHERE id=?",
                             [(time.time(), batch_id, i) for i in ids])
+
+    # ---- folders (margin.folder)
+    def pages(self):
+        """Every document that has a file, without its texts."""
+        return self.db.execute("SELECT repo, path, doc_id FROM doc WHERE status NOT IN "
+                               "('missing-file', 'deleted-in-outline') ORDER BY repo, path").fetchall()
+
+    def names(self, repo: str):
+        """Every document of a repo with its status, without its texts."""
+        return self.db.execute("SELECT path, status FROM doc WHERE repo=? ORDER BY path", (repo,)).fetchall()
+
+    def base_repo(self, doc_id: str) -> str:
+        r = self.db.execute("SELECT base_repo FROM doc WHERE doc_id=?", (doc_id,)).fetchone()
+        return (r["base_repo"] if r else None) or ""
+
+    def comments_of(self, doc_id: str):
+        return self.db.execute("SELECT c.*, o.done_at AS sent, o.id AS written_here FROM comment c LEFT JOIN outgoing o "
+                               "ON o.comment_id = c.id AND o.kind = 'new' WHERE c.document_id=? "
+                               "ORDER BY c.created_at, c.id", (doc_id,)).fetchall()
+
+    def commented(self) -> set[str]:
+        return {r["document_id"] for r in self.db.execute("SELECT DISTINCT document_id FROM comment").fetchall()}
+
+    def comments_mark(self) -> tuple:
+        """A value that changes whenever a comment arrives, is changed, is finished or is sent."""
+        return tuple(self.db.execute(
+            "SELECT count(*), max(received_at), count(resolved_at), max(resolved_at), total(length(text)), "
+            "(SELECT count(*) FROM outgoing WHERE done_at IS NULL) FROM comment").fetchone())
+
+    def places(self, doc_id: str) -> dict:
+        return {r["comment_id"]: r for r in self.db.execute(
+            "SELECT p.* FROM place p JOIN comment c ON c.id = p.comment_id WHERE c.document_id=?", (doc_id,)).fetchall()}
+
+    def put_place(self, comment_id: str, place, words: str, before: str | None, after: str | None) -> None:
+        self.db.execute("INSERT OR REPLACE INTO place(comment_id,start,stop,words,before,after) VALUES(?,?,?,?,?,?)",
+                        (comment_id, *(place or (None, None)), words, before, after))
+
+    def add_text(self, doc_id: str, sha: str, text: str, keep: int) -> None:
+        self.db.execute("INSERT OR REPLACE INTO page_text VALUES(?,?,?,?)",
+                        (doc_id, sha, zlib.compress(text.encode()), time.time()))
+        self.db.execute("DELETE FROM page_text WHERE document_id=? AND sha NOT IN (SELECT sha FROM page_text WHERE "
+                        "document_id=? ORDER BY at DESC LIMIT ?)", (doc_id, doc_id, keep))
+
+    def text_of(self, doc_id: str, sha: str) -> str | None:
+        r = self.db.execute("SELECT text FROM page_text WHERE document_id=? AND sha=?", (doc_id, sha)).fetchone()
+        return zlib.decompress(r["text"]).decode() if r else None
+
+    def taken(self, file_id: str) -> bool:
+        return self.db.execute("SELECT 1 FROM outgoing WHERE id=?", (file_id,)).fetchone() is not None
+
+    def add_outgoing(self, file_id, kind, comment_id, doc_id, folder, raw) -> None:
+        self.db.execute("INSERT OR IGNORE INTO outgoing(id,kind,comment_id,document_id,folder,raw,at) VALUES(?,?,?,?,?,?,?)",
+                        (file_id, kind, comment_id, doc_id, folder, raw, time.time()))
+
+    def unsent(self):
+        return self.db.execute("SELECT * FROM outgoing WHERE done_at IS NULL ORDER BY at, rowid").fetchall()
+
+    def waits_to_say(self, comment_id: str) -> bool:
+        """Whether a person finished or reopened a thread in a folder, and Outline does not know it yet. Until then
+        Outline's own state is the older one."""
+        return self.db.execute("SELECT 1 FROM outgoing WHERE comment_id=? AND kind<>'new' AND done_at IS NULL",
+                               (comment_id,)).fetchone() is not None
+
+    def sent(self, file_id: str, error: str | None = None, wait: float = 0.0) -> None:
+        if error is None:
+            self.db.execute("UPDATE outgoing SET done_at=?, error=NULL WHERE id=?", (time.time(), file_id))
+        else:
+            self.db.execute("UPDATE outgoing SET tries=tries+1, error=?, next_at=? WHERE id=?",
+                            (error, time.time() + wait, file_id))
 
     # ---- small values (watermarks)
     def get(self, k: str, default: str | None = None) -> str | None:

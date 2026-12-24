@@ -11,6 +11,8 @@ Each repository becomes one Outline collection. Folders become parent documents,
 - **Makes the links between your files work.** A link to another published file by its path (`[the plan](../plans/next.md)`, a folder, or a file of another repository margin publishes) leads to that file's document in Outline, and a `#section` to its heading. The file keeps its path. A page that names a file which is published later is published again by itself once that file has a document. A link to a file margin does not publish stays as it is, and margin names it once.
 - **Never settles a disagreement by "newest wins".** margin keeps both sides' text from the last sync. If only the file changed, it patches Outline. If someone edited the document in Outline, or both changed, it leaves both alone and reports the document. It finds such an edit on each catch-up poll, and again before it publishes the document, from the time Outline last saved it and who saved it.
 - **Collects comments two ways.** Outline sends a signed webhook for each new comment. A catch-up poll every few minutes finds anything the webhook missed, for example while the machine was asleep. Once an hour it also asks which threads are resolved, because a resolve makes no new comment that the poll would find. A comment that arrives both ways is recorded once.
+- **Keeps every comment in its own list, and knows its place in the file.** A comment's place is carried through each change of the file. It is not searched for again, so a comment whose words were rewritten says that it has no sure place, and never moves to the same words somewhere else.
+- **Works with a notes app too.** margin can copy chosen files into a folder that a notes app such as Obsidian shows, with the conversations on them. A comment written there joins the same list and Outline, and the answer comes back to the folder. See [Comments in a notes app](#comments-in-a-notes-app).
 - **Sends comments in batches.** A burst of comments becomes one message. A batch is delivered after a quiet period (3 minutes by default), never later than a cap after its first comment (15 minutes), and at once when a comment mentions the agent's user.
 - **Keeps the agent out of its own inbox.** Comments written by the agent's user are never recorded, so its replies cannot wake it.
 
@@ -97,6 +99,34 @@ my-project/docs/cache.md  https://docs.example.com/doc/cache-design-pbS4AcgGK0
 ```
 
 The notifier also receives every comment as structured JSON, with the document's title, link and repository path.
+
+## Comments in a notes app
+
+```toml
+[[folder]]
+path = "~/notes-copies"                  # margin writes copies of the files here, with their pictures
+pages = ["my-project/docs/*"]            # which published files, by repo name and path; * also crosses folders
+key_command = ["pass", "outline/my-key"] # the Outline key of the person who writes comments in this folder
+```
+
+margin writes the copies and reads the comments, and a small addition in the notes app shows and writes them. No two programs write the same file, so a folder that a phone and a computer keep in step has no conflicts.
+
+| File | Written by | What it holds |
+|---|---|---|
+| `<repo>/<path>.md` | margin | a copy of the file. When somebody changes the copy itself, margin leaves it alone and says so. |
+| `Comments/new/<id>.json` | the notes app, once | one comment. margin takes the file away when the page shows it. |
+| `Comments/pages/<repo>/<path>.md.json` | margin | every conversation on that file, each with its place in the copy, or with `"sure": false` |
+| `Comments/not-taken.json` | margin | the files in `new` that margin could not take, and why. They stay where they are. |
+
+A new comment looks like this. The words are the exact text of the copy, `start` counts as JavaScript counts, and `of` is the SHA-256 of the copy the person read. [`margin/folder.py`](src/margin/folder.py) names every field.
+
+```json
+{"id": "5b0c6f0e-6d0f-4c58-9f0e-2f4b7a3f1c55", "page": "my-project/docs/cache.md",
+ "words": "least recently used first", "before": "Entries leave ", "after": ".", "start": 212,
+ "of": "9f86d0…", "text": "Please also say what happens when memory is full.", "written": "2026-01-05T09:30:00+01:00"}
+```
+
+The id is chosen in the notes app and stays the same everywhere, also in Outline. `margin folders` prints what stands in each folder, and compares margin's list of comments with Outline's.
 
 ## Limits
 

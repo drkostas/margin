@@ -195,7 +195,11 @@ class Inbox:
             placed, lost = placed + (before is not None), lost + (before is None)
         return placed, lost
 
-    def record(self, c: dict, via: str) -> bool:
+    def record(self, c: dict, via: str, old: bool = False) -> bool:
+        """Keep a comment in the list. True when it is new work for its route. An `old` one, from before margin
+        looked at the workspace for the first time, is kept as already delivered."""
+        if self.s.has_comment(c["id"]):
+            return False                         # it came another way before, or was written in a folder
         own = c.get("createdById") == self.agent_id
         rec = {
             "id": c["id"], "document_id": c["documentId"], "parent_id": c.get("parentCommentId"),
@@ -209,10 +213,10 @@ class Inbox:
             "anchor_before": (self.before_of(c["documentId"], c["id"])
                               if c.get("anchorText") and not c.get("parentCommentId") else None),
             # the agent's own comment is kept for reading a thread, and is never work for it
-            "delivered_at": time.time() if own else None,
+            "delivered_at": time.time() if own or old else None,
         }
         with self.lock:
-            return self.s.add_comment(rec) and not own
+            return self.s.add_comment(rec) and not (own or old)
 
     def on_webhook(self, event: dict) -> str:
         kind = event.get("event")
@@ -232,7 +236,8 @@ class Inbox:
                 self.s.db.execute("UPDATE comment SET text=? WHERE id=? AND delivered_at IS NULL",
                                   (comment_text(model.get("data")), model["id"]))
                 # a resolve or a reopen arrives as an update of the thread's first comment
-                self.s.set_resolved(model["id"], model.get("resolvedAt"))
+                if not self.s.waits_to_say(model["id"]):
+                    self.s.set_resolved(model["id"], model.get("resolvedAt"))
             return "updated"
         return "recorded" if self.record(model, "webhook") else "known"
 
@@ -268,17 +273,17 @@ class Inbox:
         ids = self.collections()
         if not ids:
             return 0
-        n = self.poll_comments(ids)
-        self.poll_resolved()
+        where: dict[str, bool] = {}              # whether a document is margin's, asked once for each poll
+        n = self.poll_comments(ids, where)
+        self.poll_resolved(where=where)
         self.moved_all(ids)
         return n
 
-    def poll_comments(self, ids: dict[str, str]) -> int:
+    def poll_comments(self, ids: dict[str, str], where: dict[str, bool]) -> int:
         key = "poll:*"
         # ⭐ the oldest: a comment skipped here is never delivered, and the few comments since cost a page or so
         mark = self._mark(key, "poll:", ids, oldest=True)
         newest, n = mark, 0
-        where: dict[str, bool] = {}
         for c in self.o.comments():
             if mark and c["createdAt"] <= mark:
                 break
@@ -299,24 +304,34 @@ class Inbox:
     #: how often every thread margin holds is asked again whether it is resolved
     RESOLVED_EVERY = 3600.0
 
-    def poll_resolved(self, now: float | None = None) -> int:
+    def poll_resolved(self, now: float | None = None, where: dict[str, bool] | None = None) -> int:
         """Whether each thread margin holds is resolved, read again once an hour. The webhook alone told it, so a
         thread resolved before margin kept that, or while this process was down, stayed open for ever. Every
         comment is read, one request for each hundred: Outline leaves updatedAt alone when a thread is
-        resolved, so a list of the newest changes would miss it."""
+        resolved, so a list of the newest changes would miss it. The same reading finds the comments that were
+        there before margin's first look, which no poll goes back to."""
         now = time.time() if now is None else now
         if now - float(self.s.get("resolved-read:*") or 0) < self.RESOLVED_EVERY:
             return 0
-        held, n = self.s.resolved_marks(), 0
+        held, n, old = self.s.resolved_marks(), 0, 0
+        ids, mark = self.collections(), self.s.get("poll:*")
+        where = {} if where is None else where
         try:
-            for c in self.o.comments() if held else ():
-                if c["id"] in held and c.get("resolvedAt") != held[c["id"]]:
-                    self.s.set_resolved(c["id"], c.get("resolvedAt"))
-                    n += 1
+            for c in self.o.comments() if held or mark else ():
+                if c["id"] in held:
+                    if c.get("resolvedAt") != held[c["id"]] and not self.s.waits_to_say(c["id"]):
+                        self.s.set_resolved(c["id"], c.get("resolvedAt"))
+                        n += 1
+                elif mark and c["createdAt"] <= mark and not self.s.has_comment(c["id"]) \
+                        and self._ours(c["documentId"], ids, where):
+                    self.record(c, "poll", old=True)
+                    old += 1
         except OutlineError as e:
             log(f"margin: which threads are resolved was not read: {e}", err=True)
             return n                      # no mark, so the next poll tries again
         self.s.put("resolved-read:*", str(now))
+        if old:
+            log(f"margin: {old} comment(s) from before margin's first look are in its list now, as already delivered")
         if n:
             log(f"margin: {n} thread(s) had been resolved or opened again, and margin's list did not say so")
         return n
@@ -517,8 +532,8 @@ def port_holder(port: int) -> str:
     return f"{got['c']} (pid {got['p']})" if {"c", "p"} <= set(got) else "a program lsof did not name"
 
 
-def serve(inbox: Inbox, sync_pass=None, sync_every: float = 60.0) -> None:
-    """Run the webhook receiver, then loop: deliver ready batches, poll, and sync."""
+def serve(inbox: Inbox, sync_pass=None, sync_every: float = 60.0, folders=()) -> None:
+    """Run the webhook receiver, then loop: deliver ready batches, poll, sync, and look into each folder."""
     host, port = inbox.cfg.listen.rsplit(":", 1)
     secret = inbox.cfg.secret()
 
@@ -570,6 +585,8 @@ def serve(inbox: Inbox, sync_pass=None, sync_every: float = 60.0) -> None:
                 log(f"delivered a batch to {route}")
         except Exception as e:
             log(f"loop error: {e}", err=True)
+        for f in folders:
+            f.look(now, "sync" in " ".join(did))
         if did:
             # ⭐ every pass ends with its length and what it cost Outline, so a slow pass is read from the log
             log(f"pass: {', '.join(did)} in {time.monotonic() - began:.1f} s, "

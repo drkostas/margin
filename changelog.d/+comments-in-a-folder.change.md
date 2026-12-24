@@ -1,0 +1,1 @@
+margin can copy chosen files into a folder that a notes app shows (`[[folder]]`). A comment written there gets one id everywhere, joins margin's list and Outline, and its answers come back to the folder. `margin folders` compares margin's list with Outline's.

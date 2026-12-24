@@ -1,0 +1,1 @@
+margin keeps each comment's place in the file itself and carries it through every change. A comment whose words were rewritten says that its place is not sure, and never moves to the same words somewhere else.
