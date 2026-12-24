@@ -410,6 +410,26 @@ class Inbox:
                 + (f" ({refusal})" if refusal else "") + ". They came to the fallback route instead.\n\n")
         return {**msg, "route_meant": route, "refusal": refusal, "text": lead + msg["text"]}
 
+    def tell(self, route: str | None, text: str, repo=None) -> bool:
+        """Say something that is no comment to a route, through the same notifier, and to the fallback route when that
+        refuses it. False when nobody took it (the log has the words either way)."""
+        msg = {"route": route, "comments": [], "text": text, "repo": repo.name if repo else "",
+               "repo_path": str(repo.path) if repo else ""}
+        if route and self.notify(route, msg):
+            return True
+        fallback = self.cfg.notify_fallback
+        if not fallback or fallback == route:
+            return False
+        lead = f"This was meant for the route {route}, and the notifier refused it.\n\n" if route else ""
+        return self.notify(fallback, {**msg, "text": lead + text})
+
+    def tell_held(self, repo, path: str, detail: str) -> bool:
+        """Tell whoever writes a file that the check keeps it back. The route is the one its comments go to."""
+        row = self.s.doc(repo.name, path)
+        route = (route_for(self.repos, self.s, row["doc_id"]) if row else None) or repo.route_for(path)
+        return self.tell(route, f"margin did not publish {repo.name}/{path}, because the check keeps it back. {detail} "
+                                "All other files went out as always.", repo)
+
     def notify(self, route: str, msg: dict) -> bool:
         if not self.cfg.notify_command:
             print(msg["text"], flush=True)

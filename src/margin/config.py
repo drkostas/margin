@@ -30,6 +30,14 @@
                                               # refuses its route, with the refusal and the
                                               # route it was meant for
 
+    [check]
+    command = ["claude-ops", "secret-lines"]  # optional: a program that reads each file's text on
+                                              # stdin before it is published. Exit 0 publishes it,
+                                              # exit 3 keeps it back and what it printed goes to the
+                                              # file's route. {path} is the file's path in its repo.
+    route = "triage"                          # optional: who is told that the program cannot run,
+                                              # default the fallback route
+
     [sync]
     walk_seconds = 900                        # how often `margin serve` walks every repo for new
                                               # files; the passes between only re-read the files
@@ -110,6 +118,8 @@ class Config:
     walk_seconds: float = 900.0
     slow_walk_seconds: float = 5.0
     api_url: str | None = None
+    check_command: list[str] | None = None
+    check_route: str | None = None
 
     def run(self, argv: list[str]) -> str:
         return subprocess.check_output(argv, text=True).strip()
@@ -142,7 +152,7 @@ class Config:
 
 def load(path: Path = DEFAULT_PATH) -> Config:
     raw = tomllib.loads(path.read_text())
-    o, i, b, n, y = (raw.get(k, {}) for k in ("outline", "intake", "batch", "notify", "sync"))
+    o, i, b, n, y, c = (raw.get(k, {}) for k in ("outline", "intake", "batch", "notify", "sync", "check"))
     repos = [Repo(name=r["name"], path=Path(r["path"]).expanduser(),
                   include=r.get("include", ["**/*.md"]), exclude=r.get("exclude", []),
                   route=r.get("route", r["name"]), routes=r.get("routes", {}))
@@ -162,7 +172,8 @@ def load(path: Path = DEFAULT_PATH) -> Config:
         state=Path(raw.get("state", DEFAULT_STATE)).expanduser(),
         notify_fallback=n.get("fallback_route") or None,
         walk_seconds=float(y.get("walk_seconds", 900)), slow_walk_seconds=float(y.get("slow_walk_seconds", 5)),
-        api_url=o.get("api_url") or None)
+        api_url=o.get("api_url") or None, check_command=c.get("command") or None,
+        check_route=c.get("route") or n.get("fallback_route") or None)
 
 
 def locate(cfg: Config, file: Path) -> tuple[Repo, str, Path] | None:

@@ -19,6 +19,7 @@ import sys
 import time
 
 from . import batch
+from .check import TextCheck
 from .config import DEFAULT_PATH, load, locate
 from .inbox import EVENTS, Inbox, log, route_for, routed_now, serve
 from .outline import UNREACHABLE, Outline, comment_text, pin_host, unreachable
@@ -143,13 +144,26 @@ def run(argv: list[str] | None = None) -> int:
     o = connect(cfg)
     store = Store(cfg.state)
 
-    def sync_all(names=(), full=False, quiet=True, walk=True):
+    def text_check() -> TextCheck | None:
+        """The check for one pass (config `[check]`), or None when none is set."""
+        return TextCheck(cfg.check_command) if cfg.check_command else None
+
+    def unread(check: TextCheck | None) -> str | None:
+        """What to say when the check could not run and files went out without it."""
+        if check is None or not check.unread:
+            return None
+        more = f" and {len(check.unread) - 5} more" if len(check.unread) > 5 else ""
+        return (f"The check that reads a text before it is published could not run ({check.down}). So nobody read "
+                f"{', '.join(check.unread[:5])}{more}, and every file goes out as if there were no check. margin reads "
+                "them as soon as the check runs again.")
+
+    def sync_all(names=(), full=False, quiet=True, walk=True, check=None):
         out = []
         for repo in cfg.repos:
             if names and repo.name not in names:
                 continue
             for r in Syncer(o, store, repo, full=full, walk=walk,
-                            slow_walk_seconds=cfg.slow_walk_seconds, repos=cfg.repos).run():
+                            slow_walk_seconds=cfg.slow_walk_seconds, repos=cfg.repos, check=check).run():
                 if not quiet or r.action != "unchanged":
                     out.append((repo.name, r))
         return out
@@ -159,12 +173,15 @@ def run(argv: list[str] | None = None) -> int:
         if unknown:
             print(f"unknown repo(s): {', '.join(sorted(unknown))}", file=sys.stderr)
             return 2
-        res = sync_all(a.repos, a.full)
+        check = text_check()
+        res = sync_all(a.repos, a.full, check=check)
+        if unread(check):
+            print(unread(check), file=sys.stderr)
         for repo, r in res:
             print(f"{r.action:18} {repo}/{r.path}" + (f"  ({r.detail})" if r.detail else ""))
         if not res:
             print("nothing changed")
-        return 1 if any(r.action in ("error", "cannot-patch", "too-big") for _, r in res) else 0
+        return 1 if any(r.action in ("error", "cannot-patch", "too-big", "held") for _, r in res) else 0
 
     if a.cmd == "serve":
         # Outline may still be starting (a 502 from its proxy): wait for it instead of exiting
@@ -186,17 +203,27 @@ def run(argv: list[str] | None = None) -> int:
             walk = walked["at"] is None or now - walked["at"] >= cfg.walk_seconds
             if walk:
                 walked["at"] = now
-            for repo, r in sync_all(walk=walk):
+            check = text_check()
+            for repo, r in sync_all(walk=walk, check=check):
                 k = (repo, r.path)
                 if r.action in ("conflict", "outline-edited", "cannot-patch", "drift", "too-big") \
                         and said.get(k) == (r.action, r.detail):
                     continue            # still where it was: said once, not on every pass
                 said[k] = (r.action, r.detail)
                 log(f"sync: {r.action} {repo}/{r.path}" + (f"  ({r.detail})" if r.detail else ""))
+                if r.action == "held":
+                    inbox.tell_held(cfg.repo(repo), r.path, r.detail or "")
                 # a changed text moves its passages, and a rewritten one loses its mark
                 row = store.doc(repo, r.path) if r.action in ("patched", "outline-edited") else None
                 if row:
                     inbox.place(row["doc_id"])
+            # said once for each reason, to whoever looks after the check, since it is no one file's fault
+            why = check.down if check and check.unread else None
+            if why and said.get("check") != why:
+                log(unread(check), err=True)
+                inbox.tell(cfg.check_route, unread(check))
+            if why or (check and check.answered):
+                said["check"] = why
             return "sync with a walk" if walk else "sync of known files"
 
         serve(inbox, sync_pass)
@@ -210,6 +237,11 @@ def run(argv: list[str] | None = None) -> int:
         bad = [d for d in store.docs() if d["status"] != "ok"]
         for d in bad:
             print(f"{d['status']:18} {d['repo']}/{d['path']}  {d['detail'] or ''}")
+        for k in store.with_prefix("read:"):          # a file kept back that has no document yet
+            _version, answer, detail = (k["v"].split(" ", 2) + ["", ""])[:3]
+            repo, _, path = k["k"][len("read:"):].partition(":")
+            if answer == "held" and store.doc(repo, path) is None:
+                print(f"{'held':18} {repo}/{path}  {detail}")
         repos = {r.name: r for r in cfg.repos}
         pend = routed_now(store.pending(), lambda doc: route_for(repos, store, doc))
         wait = batch.due_in(pend, time.time(), cfg.quiet_seconds, cfg.cap_seconds)
@@ -253,8 +285,9 @@ def run(argv: list[str] | None = None) -> int:
                 continue
             by_repo.setdefault((hit[0].name, hit[2]), (hit[0], []))[1].append(hit[1])
         author = cfg.author()            # the comments on what you link come back to you
+        check = text_check()
         for (name, root), (repo, rels) in by_repo.items():
-            syncer = Syncer(o, store, repo, repos=cfg.repos)
+            syncer = Syncer(o, store, repo, repos=cfg.repos, check=check)
             got = {rel: (d, st, det) for rel, d, st, det in syncer.publish_status(rels, root)}
             for rel, (d, _, _) in got.items():
                 if d and author:
@@ -273,6 +306,7 @@ def run(argv: list[str] | None = None) -> int:
                     # nor forces its file over one a person did make (2026-10-16)
                     why = (" Nobody edited it: Outline cannot hold a text that long, so margin sent nothing."
                            if status == "too-big" else
+                           " Take it out of the file and link it again." if status == "held" else
                            " The other files are published as usual."
                            if status == "error" else
                            " Nobody edited it: margin could not patch it into the file's text. "
@@ -290,8 +324,8 @@ def run(argv: list[str] | None = None) -> int:
                           + (f" ({detail})" if detail else "")
                           + f".{page} The document: [{d['title']}]({doc_url(cfg.url, d)}).{why}", file=sys.stderr)
                     bad = 1
-                elif status == "too-big":
-                    print(f"not published: {name}/{rel} is too-big ({detail}).", file=sys.stderr)
+                elif status in ("too-big", "held"):
+                    print(f"not published: {name}/{rel} is {status} ({detail}).", file=sys.stderr)
                     bad = 1
                 elif status == "unreachable":
                     print(f"not published: {name}/{rel}. {detail[0].upper()}{detail[1:]}. Link it again.", file=sys.stderr)
@@ -303,6 +337,8 @@ def run(argv: list[str] | None = None) -> int:
                     print(f"not published: {name}/{rel} is excluded by the repo's include or "
                           "exclude patterns, or is not markdown", file=sys.stderr)
                     bad = 1
+        if unread(check):
+            print(unread(check), file=sys.stderr)
         return bad
 
     if a.cmd in ("accept-file", "accept-merged"):
@@ -314,7 +350,7 @@ def run(argv: list[str] | None = None) -> int:
                 print(f"refused: {f} is in no configured repo", file=sys.stderr)
                 bad = 1
                 continue
-            s = Syncer(o, store, hit[0], repos=cfg.repos)
+            s = Syncer(o, store, hit[0], repos=cfg.repos, check=text_check())
             if a.cmd == "accept-file":
                 r = s.accept_file(hit[1], hit[2])
             else:
