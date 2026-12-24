@@ -178,6 +178,11 @@ class Store:
         """When a thread was resolved, or None when it was opened again."""
         self.db.execute("UPDATE comment SET resolved_at=? WHERE id=?", (at, comment_id))
 
+    def resolved_marks(self) -> dict[str, str | None]:
+        """{the first comment of each thread: when the thread was resolved, or None}."""
+        return {r["id"]: r["resolved_at"] for r in self.db.execute(
+            "SELECT id, resolved_at FROM comment WHERE parent_id IS NULL").fetchall()}
+
     def pending(self):
         return self.db.execute("SELECT * FROM comment WHERE delivered_at IS NULL AND route IS NOT "
                                "NULL ORDER BY received_at").fetchall()

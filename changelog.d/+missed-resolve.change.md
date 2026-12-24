@@ -1,0 +1,1 @@
+Which threads are resolved is read again once an hour. margin heard of a resolve only through its webhook, so a thread that was resolved before margin 0.2 kept that, or while its webhook was lost, stayed open in its list for ever.

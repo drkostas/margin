@@ -277,6 +277,36 @@ def test_the_poll_keeps_only_comments_on_margins_collections(tmp_path):
     assert o.calls.count(("documents.info", "doc-else")) == 1                # asked once per poll
 
 
+def test_a_resolve_whose_webhook_was_lost_is_known_within_the_hour(tmp_path):
+    inbox, s, o = two_collections(tmp_path)
+    s.put("poll:*", "2026-01-09T00:00:00.000Z")                              # nothing newer than this
+    o.comment_rows = [note("c-1", "doc-a", "2026-01-02T00:00:00.000Z"), note("c-2", "doc-b", "2026-01-02T00:00:00.000Z"),
+                      note("c-new", "doc-a", "2026-01-01T00:00:00.000Z")]    # never seen: this look records nothing
+    for c in o.comment_rows[:2]:
+        inbox.record(dict(c), "webhook")
+    s.set_resolved("c-2", "2026-01-03T00:00:00.000Z")                        # and it was opened again since
+    o.comment_rows[0]["resolvedAt"] = "2026-01-04T00:00:00.000Z"
+    waiting = [r["id"] for r in s.pending()]
+    assert inbox.poll_resolved(now=10_000) == 2
+    assert s.resolved_marks() == {"c-1": "2026-01-04T00:00:00.000Z", "c-2": None}
+    assert [r["id"] for r in s.pending()] == waiting                         # nobody is woken for it
+    o.calls.clear()
+    assert inbox.poll_resolved(now=10_000 + 3_599) == 0 and o.calls == []    # not on every poll
+    assert inbox.poll_resolved(now=10_000 + 3_600) == 0 and o.calls == [("comments", None)]
+
+
+def test_a_look_at_resolved_threads_that_outline_refuses_is_tried_on_the_next_poll(tmp_path):
+    inbox, s, o = two_collections(tmp_path)
+    inbox.record(note("c-1", "doc-a", "2026-01-02T00:00:00.000Z"), "webhook")
+
+    def refused(*a, **k):
+        raise OutlineError("comments.list", 429, "rate_limit_exceeded", "later")
+    o.comments, was = refused, o.comments
+    assert inbox.poll_resolved(now=10_000) == 0 and s.get("resolved-read:*") is None
+    o.comments, o.comment_rows = was, [{**note("c-1", "doc-a", "2026-01-02T00:00:00.000Z"), "resolvedAt": "2026-01-03T00:00:00.000Z"}]
+    assert inbox.poll_resolved(now=10_060) == 1
+
+
 def test_a_known_comment_is_not_recorded_again(tmp_path):
     inbox, s, o = two_collections(tmp_path)
     s.put("poll:*", "2026-01-01T00:00:00.000Z")

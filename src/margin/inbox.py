@@ -269,6 +269,7 @@ class Inbox:
         if not ids:
             return 0
         n = self.poll_comments(ids)
+        self.poll_resolved()
         self.moved_all(ids)
         return n
 
@@ -293,6 +294,31 @@ class Inbox:
             newest = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
         if newest:
             self.s.put(key, newest)
+        return n
+
+    #: how often every thread margin holds is asked again whether it is resolved
+    RESOLVED_EVERY = 3600.0
+
+    def poll_resolved(self, now: float | None = None) -> int:
+        """Whether each thread margin holds is resolved, read again once an hour. The webhook alone told it, so a
+        thread resolved before margin kept that, or while this process was down, stayed open for ever. Every
+        comment is read, one request for each hundred: Outline leaves updatedAt alone when a thread is
+        resolved, so a list of the newest changes would miss it."""
+        now = time.time() if now is None else now
+        if now - float(self.s.get("resolved-read:*") or 0) < self.RESOLVED_EVERY:
+            return 0
+        held, n = self.s.resolved_marks(), 0
+        try:
+            for c in self.o.comments() if held else ():
+                if c["id"] in held and c.get("resolvedAt") != held[c["id"]]:
+                    self.s.set_resolved(c["id"], c.get("resolvedAt"))
+                    n += 1
+        except OutlineError as e:
+            log(f"margin: which threads are resolved was not read: {e}", err=True)
+            return n                      # no mark, so the next poll tries again
+        self.s.put("resolved-read:*", str(now))
+        if n:
+            log(f"margin: {n} thread(s) had been resolved or opened again, and margin's list did not say so")
         return n
 
     def _ours(self, document_id: str, ids: dict[str, str], where: dict[str, bool]) -> bool:
