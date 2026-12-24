@@ -231,6 +231,8 @@ def run(argv: list[str] | None = None) -> int:
                 inbox.say("check", cfg.check_route, unread(check))
             if why or (check and check.answered):
                 said["check"] = why
+            if check and check.answered:
+                inbox.unsay("check")            # it works again, so nobody hears later that it cannot run
             return "sync with a walk" if walk else "sync of known files"
 
         serve(inbox, sync_pass, folders=[Folder(f, cfg, store, inbox) for f in cfg.folders])
