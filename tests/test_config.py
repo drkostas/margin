@@ -73,6 +73,36 @@ def test_setup_claude_is_idempotent(tmp_path):
     assert (tmp_path / ".claude" / "skills" / "margin" / "SKILL.md").exists()
 
 
+def test_setup_without_the_server_never_writes_the_list_of_servers(tmp_path):
+    """--no-mcp, for a person who keeps the list of MCP servers in another way. Everything else is set up."""
+    import json
+    from margin.claude import setup
+    from margin.config import Config
+    cfg = Config.__new__(Config)
+    cfg.api_key_command = ["echo", "k"]
+    cfg.url, cfg.mcp_url = "https://docs.example.com", None
+    theirs = '{"mcpServers": {"other": {"command": "x"}}}'
+    (tmp_path / ".claude.json").write_text(theirs)
+    said = setup(cfg, home=tmp_path, mcp=False)
+    assert not any("registered" in x for x in said)
+    assert (tmp_path / ".claude.json").read_text() == theirs
+    assert not list(tmp_path.glob(".claude.json.bak-margin-*"))
+    assert (tmp_path / ".config" / "margin" / "outline-mcp-headers.sh").exists()
+    assert (tmp_path / ".claude" / "skills" / "margin" / "SKILL.md").exists()
+    deny = json.loads((tmp_path / ".claude" / "settings.json").read_text())["permissions"]["deny"]
+    assert "mcp__outline__delete_document" in deny
+    assert setup(cfg, home=tmp_path, mcp=False) == ["already set up"]
+
+
+def test_the_command_passes_the_word_on(tmp_path, monkeypatch, capsys):
+    from margin import claude, cli
+    seen = []
+    monkeypatch.setattr(cli, "load", lambda path: "cfg")
+    monkeypatch.setattr(claude, "setup", lambda cfg, mcp=True: seen.append(mcp) or ["ok"])
+    assert cli.main(["setup-claude"]) == 0 and cli.main(["setup-claude", "--no-mcp"]) == 0
+    assert seen == [True, False]
+
+
 def test_a_document_no_route_names_goes_to_whoever_linked_it(tmp_path):
     """2026-10-13: a chat's new spec had no line in `routes`, so the user's comments on it went to
     the default route, and another chat had to forward them. `margin link` now records who ran it

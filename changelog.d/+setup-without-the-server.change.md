@@ -1,0 +1,1 @@
+`margin setup-claude --no-mcp` leaves the list of MCP servers in `~/.claude.json` alone. Whoever keeps that list in another way got Outline's server back on every setup, in every session. The skill, the script with the headers and the denied tools are set up as before.
