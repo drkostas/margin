@@ -240,6 +240,10 @@ def two_collections(tmp_path: Path) -> tuple[Inbox, Store, Workspace]:
 def test_the_poll_reads_comments_and_documents_once_for_every_collection(tmp_path):
     inbox, _s, o = two_collections(tmp_path)
     inbox.poll()
+    # once for what is new, once an hour for every thread's state, and once for the documents
+    assert o.calls == [("comments", None), ("comments", None), ("documents", None)]
+    o.calls.clear()
+    inbox.poll()
     assert o.calls == [("comments", None), ("documents", None)]
 
 
@@ -281,14 +285,14 @@ def test_a_resolve_whose_webhook_was_lost_is_known_within_the_hour(tmp_path):
     inbox, s, o = two_collections(tmp_path)
     s.put("poll:*", "2026-01-09T00:00:00.000Z")                              # nothing newer than this
     o.comment_rows = [note("c-1", "doc-a", "2026-01-02T00:00:00.000Z"), note("c-2", "doc-b", "2026-01-02T00:00:00.000Z"),
-                      note("c-new", "doc-a", "2026-01-01T00:00:00.000Z")]    # never seen: this look records nothing
+                      note("c-old", "doc-a", "2026-01-01T00:00:00.000Z")]    # from before margin's first look
     for c in o.comment_rows[:2]:
         inbox.record(dict(c), "webhook")
     s.set_resolved("c-2", "2026-01-03T00:00:00.000Z")                        # and it was opened again since
     o.comment_rows[0]["resolvedAt"] = "2026-01-04T00:00:00.000Z"
     waiting = [r["id"] for r in s.pending()]
     assert inbox.poll_resolved(now=10_000) == 2
-    assert s.resolved_marks() == {"c-1": "2026-01-04T00:00:00.000Z", "c-2": None}
+    assert s.resolved_marks() == {"c-1": "2026-01-04T00:00:00.000Z", "c-2": None, "c-old": None}
     assert [r["id"] for r in s.pending()] == waiting                         # nobody is woken for it
     o.calls.clear()
     assert inbox.poll_resolved(now=10_000 + 3_599) == 0 and o.calls == []    # not on every poll

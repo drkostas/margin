@@ -333,8 +333,20 @@ class Outline:
             body["anchorText"] = anchor
         return self.data("comments.create", body)
 
+    def comment_with_id(self, comment_id: str, document_id: str, text: str, parent_id: str | None = None,
+                        anchor: dict | None = None) -> dict:
+        """A comment under an id that was chosen before Outline knew it. `anchor` holds anchorText, anchorPrefix and
+        anchorSuffix. Outline refuses one it does not find, with 400 or 404, and then keeps no comment."""
+        body = {"id": comment_id, "documentId": document_id, "text": text, **(anchor or {})}
+        if parent_id:
+            body["parentCommentId"] = parent_id
+        return self.data("comments.create", body)
+
     def resolve(self, comment_id: str) -> dict:
         return self.data("comments.resolve", {"id": comment_id})
+
+    def unresolve(self, comment_id: str) -> dict:
+        return self.data("comments.unresolve", {"id": comment_id})
 
     # ---- webhooks
     def webhooks(self) -> list[dict]:

@@ -21,6 +21,7 @@ import time
 from . import batch
 from .check import TextCheck
 from .config import DEFAULT_PATH, load, locate
+from .folder import Folder, compare
 from .inbox import EVENTS, Inbox, log, route_for, routed_now, serve
 from .outline import UNREACHABLE, Outline, comment_text, pin_host, unreachable
 from .store import Store
@@ -90,6 +91,7 @@ def run(argv: list[str] | None = None) -> int:
     p.add_argument("files", nargs="+")
     p.add_argument("--undo", action="append", default=[],
                    help="text from a part of their edit the person agreed to undo (repeatable)")
+    sub.add_parser("folders", help="what stands in each folder, and margin's list of comments beside Outline's")
     p = sub.add_parser("setup-claude", help="wire margin and Outline into Claude Code; safe to run again")
     p.add_argument("--no-mcp", action="store_true",
                    help="do not register Outline's MCP server in ~/.claude.json, where every session starts it")
@@ -229,7 +231,7 @@ def run(argv: list[str] | None = None) -> int:
                 said["check"] = why
             return "sync with a walk" if walk else "sync of known files"
 
-        serve(inbox, sync_pass)
+        serve(inbox, sync_pass, folders=[Folder(f, cfg, store, inbox) for f in cfg.folders])
         return 0
 
     if a.cmd == "webhook":
@@ -250,6 +252,26 @@ def run(argv: list[str] | None = None) -> int:
         wait = batch.due_in(pend, time.time(), cfg.quiet_seconds, cfg.cap_seconds)
         print(f"{len(store.docs())} documents, {len(bad)} need attention, {len(pend)} comment(s) "
               "waiting" + (f", next batch in {int(wait)} s" if wait is not None else ""))
+        return 0
+
+    if a.cmd == "folders":
+        inbox = Inbox(cfg, o, store)
+        for f in (Folder(x, cfg, store, inbox) for x in cfg.folders):
+            pages = f.pages()
+            rows = [r for p in pages.values() for r in store.comments_of(p.doc_id) if not r["parent_id"] and r["anchor"]]
+            sure = {k for p in pages.values() for k, r in store.places(p.doc_id).items() if r["start"] is not None}
+            waits = [r for r in store.unsent() if r["folder"] == f.name]
+            left = [n for n in f._new() if not store.taken(n[:-5].lower())]
+            print(f"{f.root}: {len(pages)} page(s), {len(rows)} comment(s) on a passage, {len(rows) - len(sure)} not sure of "
+                  f"the place, {len(waits)} not in Outline yet, {len(left)} file(s) not taken")
+            for r in waits:
+                print(f"  not in Outline yet: {r['kind']} {r['comment_id']}  {r['error'] or ''}".rstrip())
+        only_there, only_here, state = compare(o, store)
+        print(f"only in Outline {len(only_there)}, only in margin's list {len(only_here)}, "
+              f"finished in one and not in the other {len(state)}")
+        for what, ids in (("only in Outline", only_there), ("only here", only_here), ("finished in one", state)):
+            for i in ids:
+                print(f"  {what}: {i}")
         return 0
 
     if a.cmd == "anchors":

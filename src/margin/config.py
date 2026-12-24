@@ -45,6 +45,12 @@
     slow_walk_seconds = 5                     # a walk longer than this names its largest folders,
                                               # once a day, so a folder to exclude is found by name
 
+    [[folder]]                                # optional: copies of published files in a folder that a notes app
+    path = "~/notes-copies"                   # shows. A comment written there joins margin's list and Outline
+    pages = ["my-project/docs/**"]            # (margin.folder)
+    conversations = true                      # and every other page that has a comment, from its first one on
+    key_command = [...]                       # the Outline key of the person who writes comments there
+
     [[repo]]
     name = "my-project"                       # becomes the Outline collection
     path = "~/code/my-project"
@@ -97,6 +103,14 @@ class Repo:
 
 
 @dataclass
+class FolderConf:
+    path: Path
+    pages: list[str]
+    key_command: list[str]
+    conversations: bool = False               # also every page that holds a comment, wherever it was written
+
+
+@dataclass
 class Config:
     url: str
     api_key_command: list[str]
@@ -120,6 +134,7 @@ class Config:
     api_url: str | None = None
     check_command: list[str] | None = None
     check_route: str | None = None
+    folders: list[FolderConf] = field(default_factory=list)
 
     def run(self, argv: list[str]) -> str:
         return subprocess.check_output(argv, text=True).strip()
@@ -173,7 +188,10 @@ def load(path: Path = DEFAULT_PATH) -> Config:
         notify_fallback=n.get("fallback_route") or None,
         walk_seconds=float(y.get("walk_seconds", 900)), slow_walk_seconds=float(y.get("slow_walk_seconds", 5)),
         api_url=o.get("api_url") or None, check_command=c.get("command") or None,
-        check_route=c.get("route") or n.get("fallback_route") or None)
+        check_route=c.get("route") or n.get("fallback_route") or None,
+        folders=[FolderConf(Path(f["path"]).expanduser(), f.get("pages", []), f["key_command"],
+                            bool(f.get("conversations", False)))
+                 for f in raw.get("folder", [])])
 
 
 def locate(cfg: Config, file: Path) -> tuple[Repo, str, Path] | None:

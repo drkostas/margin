@@ -652,7 +652,7 @@ class Syncer:
         import os
         excludes = ALWAYS_EXCLUDE + self.repo.exclude
         out = set()
-        for row in self.s.docs(self.repo.name):
+        for row in self.s.names(self.repo.name):
             if row["status"] == "missing-file":
                 # the walk decided it is not one of the repo's files (gone, or now inside a repository of its own,
                 # or excluded); reading it here would mark it found and the next walk would mark it gone again
@@ -705,7 +705,7 @@ class Syncer:
                 results.append(self.one(key, None))
             except OutlineError as e:
                 results.append(Result(key, "error", str(e)))
-        for row in self.s.docs(self.repo.name):
+        for row in self.s.names(self.repo.name):
             # a pass that did not walk knows only that a path is gone from the disk, not that a folder still
             # standing has no file margin publishes, so it leaves that to the walk
             if (row["path"] not in seen and row["status"] != "missing-file"

@@ -307,7 +307,7 @@ def test_a_pass_of_serve_tells_each_thing_once(w, tmp_path, monkeypatch):
     w.o.wait_ready = lambda log=None: None
     monkeypatch.setattr(cli, "connect", lambda cfg: w.o)
     monkeypatch.setattr(cli, "ensure_webhook", lambda cfg, o: "webhook")
-    monkeypatch.setattr(cli, "serve", lambda inbox, sync_pass: passes.append(sync_pass))
+    monkeypatch.setattr(cli, "serve", lambda inbox, sync_pass, **_: passes.append(sync_pass))
     monkeypatch.setattr(Inbox, "notify", lambda self, route, msg: told.append((route, msg["text"])) or True)
     monkeypatch.setattr(Inbox, "place", lambda self, doc_id: None)
     w.file(LEAK)
