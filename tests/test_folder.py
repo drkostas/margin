@@ -561,3 +561,63 @@ def test_a_folder_that_cannot_be_looked_at_is_said_once(desk, monkeypatch):
     assert len(desk.told) == 1 and "Operation not permitted" in desk.told[0][1]
     desk.look()
     assert not desk.folder.troubles and desk.new() == [] and len(desk.agent.all) == 1
+
+
+@pytest.mark.parametrize("refuse", ["False", "raise"])
+def test_what_the_notifier_refused_is_said_again_after_a_minute(desk, refuse):
+    desk.look(synced=True)
+    odd, second = desk.write(text=" "), desk.write(text="Hello.", page="home/docs/none.md")
+    heard, asked, up = desk.inbox.tell, [], []
+
+    def tell(route, text, repo=None):
+        asked.append(text)
+        if not up and refuse == "raise":
+            raise FileNotFoundError(2, "No such file or directory", "notifier")
+        return bool(up) and heard(route, text, repo)
+    desk.inbox.tell = tell
+    desk.look(later=400)
+    assert len(asked) == 1 and not desk.told
+    assert {x["file"] for x in not_taken(desk)} == {f"{odd}.json", f"{second}.json"}    # the list does not wait for it
+    desk.look(later=10)
+    assert len(asked) == 1                                       # and it is not asked at every look
+    up.append(True)
+    desk.look(later=60)
+    assert len(asked) == 2 and len(desk.told) == 1 and odd in desk.told[0][1] and second in desk.told[0][1]
+    desk.look(later=400)
+    assert len(asked) == 2                                       # heard once is enough
+
+
+def test_a_changed_copy_is_said_until_somebody_heard_it(desk):
+    desk.look(synced=True)
+    desk.copy.write_text(PLAN + "\nA line of my own.\n")
+    heard, up = desk.inbox.tell, []
+    desk.inbox.tell = lambda *a, **k: bool(up) and heard(*a, **k)
+    desk.look(synced=True, later=60)
+    desk.inbox.say_again(desk.now)
+    assert not desk.told
+    up.append(True)
+    for _ in range(3):
+        desk.look(synced=True, later=60)
+        desk.inbox.say_again(desk.now)
+    assert len(desk.told) == 1 and "Somebody changed the copy" in desk.told[0][1]
+    assert desk.copy.read_text().endswith("A line of my own.\n")
+
+
+def test_margin_leaves_every_file_alone_that_it_did_not_write(desk):
+    """The folder can hold more than margin's pages: the settings of the notes app, and pages from elsewhere."""
+    others = {".obsidian/app.json": "{}", "Notion/A page.md": "# A page\n", "Comments/pages/Notion/A page.md.json": "{}",
+              "home/a note of mine.md": "Mine.\n", "Loose.md": "Loose.\n", "Comments/Read me.md": "Hello.\n"}
+    for name, text in others.items():
+        (desk.root / name).parent.mkdir(parents=True, exist_ok=True)
+        (desk.root / name).write_text(text)
+    before = {n: (desk.root / n).stat().st_mtime_ns for n in others}
+    desk.look(synced=True)
+    good = desk.on("tomatoes")
+    odd = desk.write(text="On a page from elsewhere.", page="Notion/A page.md")
+    desk.look()
+    desk.file.write_text(PLAN + "\nMore.\n")
+    desk.look(synced=True, later=400)
+    assert {n: (desk.root / n).read_text() for n in others} == others
+    assert {n: (desk.root / n).stat().st_mtime_ns for n in others} == before
+    assert good in desk.agent.all and [x["file"] for x in not_taken(desk)] == [f"{odd}.json"]
+    assert "keeps no page 'Notion/A page.md'" in not_taken(desk)[0]["why"]

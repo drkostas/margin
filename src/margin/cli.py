@@ -217,6 +217,8 @@ def run(argv: list[str] | None = None) -> int:
                 log(f"sync: {r.action} {repo}/{r.path}" + (f"  ({r.detail})" if r.detail else ""))
                 if r.action == "held":
                     inbox.tell_held(cfg.repo(repo), r.path, r.detail or "")
+                else:
+                    inbox.unsay(f"held:{repo}/{r.path}")
                 # a changed text moves its passages, and a rewritten one loses its mark
                 row = store.doc(repo, r.path) if r.action in ("patched", "outline-edited") else None
                 if row:
@@ -226,7 +228,7 @@ def run(argv: list[str] | None = None) -> int:
             why = check.kind if check and check.unread else None
             if why and said.get("check") != why:
                 log(unread(check), err=True)
-                inbox.tell(cfg.check_route, unread(check))
+                inbox.say("check", cfg.check_route, unread(check))
             if why or (check and check.answered):
                 said["check"] = why
             return "sync with a walk" if walk else "sync of known files"

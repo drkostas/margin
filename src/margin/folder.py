@@ -128,6 +128,7 @@ class Folder:
         # what goes wrong: since when, why, and whether somebody was told. Kept, so a new start does not say it again
         self.kept = f"trouble:{self.name}:"
         self.troubles = {r["k"][len(self.kept):]: json.loads(r["v"]) for r in store.with_prefix(self.kept)}
+        self.asked = float("-inf")                # when the fallback route was last told of them
         self.away: dict[str, str] = {}            # pages that wait for an answer of Outline, and what it said
         self.mark: tuple | None = None
         self.read: dict[str, tuple] = {}          # each page's source as it was when its copy was written
@@ -195,21 +196,38 @@ class Folder:
                               "written there reaches nobody. It tries again every few seconds.")
             except Exception as also:            # noqa: BLE001 - margin's own list does not answer
                 log(f"folder {self.root}: {_why(e)}, and then {_why(also)}", err=True)
+        try:
+            self._tell(now)
+        except Exception as e:                   # noqa: BLE001 - not said, so it is tried again after AGAIN
+            log(f"folder {self.root}: nobody could be told: {_why(e)}", err=True)
 
     def _trouble(self, what: str, why: str, now: float, say: str, since: float | None = None) -> None:
-        """Keep that something goes wrong, and tell the fallback route once when it has lasted for PATIENCE."""
+        """Keep that something goes wrong, since when and why, until `_fine` says that it is over."""
         kept = self.troubles.get(what)
-        t = dict(kept or {"since": since or now, "why": None, "said": False})
-        if t["why"] != why:
-            t["why"] = why
-            log(f"folder {self.root}: {what}: {why}", err=True)
-        tell = not t["said"] and now - t["since"] >= PATIENCE
-        t["said"] = t["said"] or tell
+        t = {**(kept or {"since": since or now, "said": False}), "why": why, "say": say}
         if t != kept:
+            if not kept or kept["why"] != why:
+                log(f"folder {self.root}: {what}: {why}", err=True)
             self.troubles[what] = t
             self.s.put(self.kept + what, json.dumps(t))
-        if tell:
-            self.inbox.tell(self.cfg.notify_fallback, f"{say} The reason is that {why}.")
+
+    def _lasts(self, what: str, now: float) -> bool:
+        """Whether something has gone wrong for longer than PATIENCE, so that a person has to hear of it."""
+        t = self.troubles.get(what)
+        return t is not None and now - t["since"] >= PATIENCE
+
+    def _tell(self, now: float) -> None:
+        """Tell the fallback route what goes wrong for longer than PATIENCE, everything in one message. ⭐ Said is
+        what somebody heard. A notifier that refuses, while it is started anew for example, is asked again."""
+        due = {k: t for k, t in self.troubles.items() if not t["said"] and self._lasts(k, now)}
+        if not due or now - self.asked < AGAIN:
+            return
+        self.asked = now
+        if self.inbox.tell(self.cfg.notify_fallback, "\n\n".join(f"{t['say']} The reason is that {t['why']}."
+                                                                 for t in due.values())):
+            for k, t in due.items():
+                self.troubles[k] = {**t, "said": True}
+                self.s.put(self.kept + k, json.dumps(self.troubles[k]))
 
     def _fine(self, what: str) -> None:
         if self.troubles.pop(what, None):
@@ -244,7 +262,7 @@ class Folder:
         """Take each file of `new` into the list. An answer can be read before the comment it answers, so what did
         not go in is tried once more after the others."""
         left = [n for n in names if not (_id(n) and self.s.taken(_id(n)))
-                and (now - self.tried.get(n, 0.0) >= AGAIN or not self._named(n))]
+                and (now - self.tried.get(n, 0.0) >= AGAIN or not self._lasts(f"file:{_whole(n)}", now))]
         for last in (False, True):
             again = []
             for n in left:
@@ -260,14 +278,11 @@ class Folder:
         here = {f"file:{_whole(n)}" for n in names}
         for k in [k for k in self.troubles if k.startswith("file:") and k not in here]:
             self._fine(k)                        # somebody took the file away
-        whys = {k[len("file:"):]: t["why"] for k, t in self.troubles.items() if k.startswith("file:") and t["said"]}
+        whys = {k[len("file:"):]: t["why"] for k, t in self.troubles.items()
+                if k.startswith("file:") and self._lasts(k, now)}
         report = self.root / "Comments" / "not-taken.json"
         if whys or report.exists():
             write(report, _json([{"file": n, "why": w} for n, w in sorted(whys.items())]))
-
-    def _named(self, name: str) -> bool:
-        """Whether a file stands in not-taken.json."""
-        return self.troubles.get(f"file:{_whole(name)}", {}).get("said", False)
 
     def _wait(self, name: str, why: str, now: float) -> None:
         try:
@@ -466,13 +481,14 @@ class Folder:
 
     def _changed(self, page: Page, has: str) -> None:
         """Say once that somebody changed the text of a copy, to the route its comments go to."""
-        if self.s.get(f"edited:{self.name}:{page.doc_id}") == has:
+        k = f"edited:{self.name}:{page.doc_id}"
+        if self.s.get(k) == has:
             return
-        self.s.put(f"edited:{self.name}:{page.doc_id}", has)
+        self.s.put(k, has)
         log(f"folder {self.root}: the copy of {page.name} was changed, so margin leaves it alone", err=True)
-        self.inbox.tell(self.inbox.route_of(page.doc_id), f"Somebody changed the copy of {page.name} in the folder "
-                        f"{self.root}, and not only a comment on it. margin does not write over it. Put what is right "
-                        "into the file itself, and then delete the copy. margin writes a new one.", page.repo)
+        self.inbox.say(k, self.inbox.route_of(page.doc_id), f"Somebody changed the copy of {page.name} in the folder "
+                       f"{self.root}, and not only a comment on it. margin does not write over it. Put what is right "
+                       "into the file itself, and then delete the copy. margin writes a new one.", page.repo)
 
     def _pictures(self, page: Page, text: str, base: Path) -> None:
         top = page.repo.path.resolve()
