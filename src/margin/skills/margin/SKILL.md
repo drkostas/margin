@@ -55,8 +55,8 @@ message tells what is on it now (none of the change, or part of it and where it 
 "not published: ... is held" means that a program reads each text before it goes out, and that it keeps
 yours back. The message names the lines, for example a line that looks like it shows a password. Change
 what it names in the file and run `margin link` again. A message that comes to you by itself ("margin did
-not publish ...") asks for the same. Never print the value of such a line, neither in your reply nor in a
-command.
+not publish ...") asks for the same. `margin accept-file` and `margin accept-merged` do not publish such a file
+either. Never print the value of such a line, neither in your reply nor in a command.
 
 To show a picture, save it next to the document (for example in a `shots/` folder beside it) and
 refer to it by a relative path, `![What it shows](shots/name.png)`. margin uploads it to the

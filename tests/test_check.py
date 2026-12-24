@@ -16,7 +16,7 @@ from margin.config import Repo, load
 from margin.inbox import Inbox
 from margin.store import Store
 from margin.sync import Syncer
-from test_sync import FakeOutline
+from test_sync import FakeOutline, FakeOutlineWithPeople
 from test_too_big import CountingOutline
 
 READER = """import pathlib, sys
@@ -93,7 +93,7 @@ def test_a_published_file_that_gets_a_leak_keeps_its_older_text(w):
     assert w.syncer().held("notes.md") is None
 
 
-def test_a_file_put_back_to_what_is_published_is_ok_again_without_a_start(w):
+def test_a_file_put_back_to_what_is_published_is_ok_again(w):
     w.file(CLEAN)
     w.run()
     w.file(LEAK)
@@ -101,7 +101,60 @@ def test_a_file_put_back_to_what_is_published_is_ok_again_without_a_start(w):
     n = len(w.starts)
     w.file(CLEAN)
     w.run()
-    assert w.store.doc("repo", "notes.md")["status"] == "ok" and len(w.starts) == n
+    assert w.store.doc("repo", "notes.md")["status"] == "ok" and len(w.starts) == n + 1
+    w.run()
+    assert len(w.starts) == n + 1
+
+
+def test_accept_file_refuses_a_file_kept_back_and_changes_nothing(tmp_path):
+    w = World(tmp_path, FakeOutlineWithPeople())
+    w.file(CLEAN)
+    w.run()
+    w.file(LEAK)
+    w.run()
+    row, before = dict(w.store.doc("repo", "notes.md")), dict(w.o.docs["d1"])
+    r = w.syncer().accept_file("notes.md")
+    assert r.action == "refused" and "line 5: a leak" in r.detail and "Take the line out of the file" in r.detail
+    assert dict(w.store.doc("repo", "notes.md")) == row and w.o.docs["d1"] == before and row["status"] == "held"
+    w.run()
+    assert w.store.doc("repo", "notes.md")["status"] == "held"
+    # and a file in a conflict that no pass has read yet
+    w.file(CLEAN)
+    w.run()
+    w.store.mark("repo", "notes.md", "conflict", "both sides")
+    base = w.store.doc("repo", "notes.md")["base_repo"]
+    w.file(LEAK)
+    assert w.syncer().accept_file("notes.md").action == "refused"
+    assert w.store.doc("repo", "notes.md")["base_repo"] == base and w.o.docs["d1"] == before
+
+
+def test_accept_merged_refuses_a_file_kept_back_and_changes_nothing(tmp_path):
+    w = World(tmp_path, FakeOutlineWithPeople())
+    w.file(CLEAN)
+    w.run()
+    w.o.docs["d1"]["text"] = w.o.docs["d1"]["text"].replace("Second line.", "Second line, by a person.")
+    w.file("# Notes\n\nFirst line.\n\nSecond line, by a person.\n\nLEAK here.\n")
+    w.run()
+    row, before = dict(w.store.doc("repo", "notes.md")), dict(w.o.docs["d1"])
+    r = w.syncer().accept_merged("notes.md")
+    assert r.action == "refused" and "line 7: a leak" in r.detail
+    assert dict(w.store.doc("repo", "notes.md")) == row and w.o.docs["d1"] == before
+    # without the leak it is accepted as always
+    w.file("# Notes\n\nFirst line.\n\nSecond line, by a person.\n\nThe end.\n")
+    assert w.syncer().accept_merged("notes.md").action == "patched" and "The end." in w.o.docs["d1"]["text"]
+
+
+@pytest.mark.parametrize("walk", [True, False])
+def test_a_new_file_kept_back_is_forgotten_once_it_is_gone(w, walk):
+    w.file(LEAK)
+    w.file(LEAK, "other.md")
+    w.run()
+    (w.root / "notes.md").rename(w.root / "renamed.md")
+    s = w.syncer()
+    s.walk = walk
+    s.run()
+    left = {r["k"] for r in w.store.with_prefix("read:")}
+    assert left == {"read:repo:other.md"} | ({"read:repo:renamed.md"} if walk else set())
 
 
 def test_the_program_starts_once_for_each_version_of_a_file(w):
@@ -160,6 +213,12 @@ def test_a_program_that_cannot_run_keeps_nothing_back_and_is_said(w, broken):
     n = len(w.starts)
     w.run()
     assert len(w.starts) == n == 2
+    # the leak is still on the page, so its status stays, until the file loses it
+    assert w.store.doc("repo", "notes.md")["status"] == "held"
+    r = w.syncer().accept_file("notes.md")
+    assert r.action == "refused" and w.store.doc("repo", "notes.md")["status"] == "held"
+    w.file(CLEAN)
+    assert w.run()["notes.md"].action == "patched" and w.store.doc("repo", "notes.md")["status"] == "ok"
 
 
 def test_a_program_that_is_not_there_or_does_not_answer(tmp_path, monkeypatch):
@@ -234,6 +293,11 @@ def test_sync_and_status_and_link_on_the_command_line(w, tmp_path, monkeypatch, 
     w.file("# Plan\n\nAnother plan.\n", "plan.md")
     assert cli.main(["--config", str(path), "link", str(w.root / "plan.md")]) == 0
     assert "could not run" in capsys.readouterr().err
+    w.store.mark("repo", "plan.md", "conflict", "both sides")
+    monkeypatch.setattr(Syncer, "accept_file", lambda self, rel, root=None: self.one(rel, rel))
+    w.file("# Plan\n\nA third plan.\n", "plan.md")
+    cli.main(["--config", str(path), "accept-file", str(w.root / "plan.md")])
+    assert "could not run" in capsys.readouterr().err
 
 
 def test_a_pass_of_serve_tells_each_thing_once(w, tmp_path, monkeypatch):
@@ -260,6 +324,12 @@ def test_a_pass_of_serve_tells_each_thing_once(w, tmp_path, monkeypatch):
         w.file(f"# Plan\n\nA plan, version {n}.\n", "plan.md")
         one_pass()
     assert [r for r, _ in told] == ["writer", "keeper"] and "could not run" in told[1][1] and "repo/plan.md" in told[1][1]
+    # the same end with other words (a process number, a time) is not news
+    w.reader.write_text("import os, sys; sys.exit(f'process {os.getpid()} failed')")
+    for n in range(3):
+        w.file(f"# Plan\n\nA plan, turn {n}.\n", "plan.md")
+        one_pass()
+    assert [r for r, _ in told] == ["writer", "keeper"]
     # it runs again and breaks again: that is news
     w.reader.write_text(READER)
     one_pass()

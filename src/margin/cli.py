@@ -217,8 +217,9 @@ def run(argv: list[str] | None = None) -> int:
                 row = store.doc(repo, r.path) if r.action in ("patched", "outline-edited") else None
                 if row:
                     inbox.place(row["doc_id"])
-            # said once for each reason, to whoever looks after the check, since it is no one file's fault
-            why = check.down if check and check.unread else None
+            # said once for each kind of failure, to whoever looks after the check, since it is no one file's fault. The
+            # words are not compared: a program that prints a time or a process number has new ones on every pass
+            why = check.kind if check and check.unread else None
             if why and said.get("check") != why:
                 log(unread(check), err=True)
                 inbox.tell(cfg.check_route, unread(check))
@@ -343,14 +344,14 @@ def run(argv: list[str] | None = None) -> int:
 
     if a.cmd in ("accept-file", "accept-merged"):
         from .outline import doc_url
-        bad = 0
+        bad, check = 0, text_check()
         for f in a.files:
             hit = locate(cfg, Path(f))
             if not hit:
                 print(f"refused: {f} is in no configured repo", file=sys.stderr)
                 bad = 1
                 continue
-            s = Syncer(o, store, hit[0], repos=cfg.repos, check=text_check())
+            s = Syncer(o, store, hit[0], repos=cfg.repos, check=check)
             if a.cmd == "accept-file":
                 r = s.accept_file(hit[1], hit[2])
             else:
@@ -363,6 +364,8 @@ def run(argv: list[str] | None = None) -> int:
                 print(f"refused: {hit[0].name}/{hit[1]} ({r.action}"
                       + (f": {r.detail}" if r.detail else "") + ")", file=sys.stderr)
                 bad = 1
+        if unread(check):
+            print(unread(check), file=sys.stderr)
         return bad
 
     if a.cmd == "thread":

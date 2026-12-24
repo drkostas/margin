@@ -22,7 +22,8 @@ class TextCheck:
 
     def __init__(self, command: list[str], timeout: float = TIMEOUT_S):
         self.command, self.timeout = list(command), timeout
-        self.down: str | None = None           # why it could not run
+        self.down: str | None = None           # why it could not run, in words
+        self.kind: str | None = None           # and which kind of failure that is, the same one on every pass
         self.answered = False                  # it ran and answered at least once
         self.unread: list[str] = []            # the files that went out without being read
 
@@ -34,8 +35,9 @@ class TextCheck:
             p = subprocess.run([a.replace("{path}", path) for a in self.command], input=text, text=True, encoding="utf-8",
                                errors="replace", capture_output=True, timeout=self.timeout)
         except (OSError, subprocess.SubprocessError) as e:
+            self.kind = type(e).__name__
             self.down = ("it gave no answer in " + f"{self.timeout:g} s" if isinstance(e, subprocess.TimeoutExpired)
-                         else f"{type(e).__name__}: {e}")
+                         else f"{self.kind}: {e}")
             return "unread", self.down
         self.answered = p.returncode in (0, KEEPS_BACK)
         if p.returncode == 0:
@@ -43,5 +45,6 @@ class TextCheck:
         if p.returncode == KEEPS_BACK:
             return "held", " ".join(p.stdout.split())[:900] or "the check named no line"
         why = " ".join((p.stderr or p.stdout).split())[-200:]
-        self.down = f"exit {p.returncode}" + (f", {why}" if why else "")
+        self.kind = f"exit {p.returncode}"
+        self.down = self.kind + (f", {why}" if why else "")
         return "unread", self.down

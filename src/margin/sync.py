@@ -511,6 +511,10 @@ class Syncer:
                 self.pin(key, Path(root) / rel)          # the worktree's version is the file
             if row["status"] in ("ok", None):
                 return Result(key, "refused", "there is no conflict: the document matches the file")
+            src = dict(tree(files(self.repo))).get(key)
+            kept = self._refused_by_check(key, row, self.source(key, src))
+            if kept:
+                return kept
             me = self.o.me()["id"]
             notes = list(self.o.comments(document_id=row["doc_id"]))
             if notes:
@@ -525,7 +529,6 @@ class Syncer:
             # patches the file in even when only Outline had moved (outline-edited)
             self.s.save_doc(self.repo.name, key, row["doc_id"], row["collection_id"],
                             "", doc["text"], "ok", None, updated_at=doc.get("updatedAt"))
-            src = dict(tree(files(self.repo))).get(key)
             r = self.one(key, src)
             if r.action not in ("cannot-patch", "drift"):
                 return r
@@ -617,6 +620,9 @@ class Syncer:
                 said += [f"still has {k.strip()[:80]!r}, which was removed in Outline" for k in kept[:3]]
                 return Result(key, "refused", "the file does not carry the Outline edit: "
                                               + ", ".join(said))
+            held = self._refused_by_check(key, row, src)
+            if held:
+                return held
             # Outline's text is the base now, and the file's baseline is cleared so the next step
             # patches the file in even when the file had not moved since the last sync
             self.s.save_doc(self.repo.name, key, row["doc_id"], row["collection_id"],
@@ -707,6 +713,11 @@ class Syncer:
                 self.s.mark(self.repo.name, row["path"], "missing-file",
                             "the file is gone from the repo; the document is kept")
                 results.append(Result(row["path"], "missing-file"))
+        prefix = self._read_key("")
+        for k in self.s.with_prefix(prefix):               # the check's answer about a file ends with the file
+            path = k["k"][len(prefix):]
+            if path not in seen and (self.walk or not (self.repo.path / path).exists()):
+                self.s.db.execute("DELETE FROM kv WHERE k=?", (k["k"],))
         return results
 
     def _send(self, send, doc_id: str, *piece: str) -> tuple[str, OutlineError | None]:
@@ -1018,14 +1029,28 @@ class Syncer:
         _version, answer, said = ((self.s.get(self._read_key(key)) or "").split(" ", 2) + ["", ""])[:3]
         return said if answer == "held" else None
 
-    def _keep_back(self, key: str, row, src: str | None, text: str) -> Result | None:
+    def _refused_by_check(self, key: str, row, src: str | None) -> Result | None:
+        """The refusal of a file the check keeps back, asked before accept-file or accept-merged writes anything.
+        ⛔ They set the document to ok and clear its baseline first, and a file kept back is not sent after that, so its
+        document read as ok while it had an older text, and no pass said so again. The whole text counts as new here,
+        because with a cleared baseline every line of it is sent."""
+        if src is None:
+            return None
+        self.asked = True
+        kept = self._keep_back(key, row, src, (self.repo.path / src).read_text(errors="replace"), whole=True)
+        return kept and Result(key, "refused", f"the check keeps the file back. {kept.detail} Take the line out of the "
+                                               "file, and margin link publishes it")
+
+    def _keep_back(self, key: str, row, src: str | None, text: str, whole: bool = False) -> Result | None:
         """The check's answer about a text that would be sent for the first time: the result of a file it keeps back,
         or None when margin goes on as always. Nothing is sent for a file kept back. Its document (if there is one)
         keeps its older text and the status held, and the result says it once for each version of the file, then
         reads as unchanged.
 
         The program is started once for each version of a file. A text that only lost its end holds nothing new, so
-        it is not started for that, nor for the files of a pass in which nothing changed."""
+        it is not started for that, nor for the files of a pass in which nothing changed. A document that is held is
+        always asked about, because what the program named can be on the page already. `whole` asks about a text that
+        is on the page too."""
         if self.check is None or src is None:
             return None
         if self._unread is None:
@@ -1033,7 +1058,7 @@ class Syncer:
             self._unread = {r["k"][len(prefix):] for r in self.s.with_prefix(prefix)}
         late = key in self._unread                  # it went out while the program could not run
         shown = row is not None and (row["base_repo"] or "").startswith(text)
-        if shown and not late:
+        if shown and not late and not whole and row["status"] != "held":
             return None
         version = hashlib.sha256(text.encode()).hexdigest()
         kept = (self.s.get(self._read_key(key)) or "").split(" ", 2)
@@ -1044,7 +1069,8 @@ class Syncer:
                 return Result(key, "unchanged")
         answer, said = self.check.read(src, text)
         if answer == "unread":
-            self.check.unread.append(f"{self.repo.name}/{src}")
+            if f"{self.repo.name}/{src}" not in self.check.unread:
+                self.check.unread.append(f"{self.repo.name}/{src}")
             if not late:
                 self.s.put(self._unread_key(key), version)
                 self._unread.add(key)
@@ -1056,7 +1082,7 @@ class Syncer:
             self.s.put(self._read_key(key), f"{version} clean")
             return None
         detail = f"{said} " + (
-            "It is on the page already, because the check could not run when the file went out." if shown else
+            "It is on the page already, because the file went out before the check read it." if shown else
             "The document is as it was before." if row is not None else "No document was made.")
         self.s.put(self._read_key(key), f"{version} held {detail}")
         if row is not None:
