@@ -428,6 +428,25 @@ def test_the_two_lists_are_compared(desk):
 def test_the_folder_is_read_from_the_settings(tmp_path):
     f = tmp_path / "c.toml"
     f.write_text('[outline]\nurl = "https://o.example.org"\napi_key_command = ["true"]\n'
-                 '[[folder]]\npath = "~/copies"\npages = ["home/**"]\nkey_command = ["echo", "k"]\n')
+                 '[[folder]]\npath = "~/copies"\npages = ["home/**"]\nkey_command = ["echo", "k"]\nconversations = true\n')
     got, = load(f).folders
-    assert got.path.is_absolute() and got.pages == ["home/**"] and got.key_command == ["echo", "k"]
+    assert got.conversations and got.path.is_absolute() and got.pages == ["home/**"] and got.key_command == ["echo", "k"]
+
+
+@pytest.mark.parametrize("key,rel", [("plans/roof.md", "plans/roof.md"), ("plans", "plans/README.md")])
+def test_a_page_comes_into_the_folder_with_its_first_comment(desk, key, rel):
+    (desk.repo / "plans").mkdir()
+    (desk.repo / rel).write_text("# The roof\n\nNew tiles in May.\n")
+    desk.store.save_doc("home", key, "doc-2", "col-1", "", "")
+    c = {"id": "c-9", "documentId": "doc-2", "createdById": PERSON, "createdBy": {"name": "Person"},
+         "createdAt": "2026-12-01T10:00:00.000Z", "data": {}, "anchorText": ""}
+    copy = desk.root / "home" / rel
+    desk.look(synced=True)
+    desk.inbox.record(c, "webhook")
+    desk.look()
+    assert not copy.exists()                                     # only when the folder asks for it
+    desk.cfg.folders[0].conversations = True
+    desk.again()
+    desk.look()
+    assert copy.read_text().startswith("# The roof")
+    assert (desk.root / "Comments" / "pages" / "home" / f"{rel}.json").exists() and desk.copy.exists()

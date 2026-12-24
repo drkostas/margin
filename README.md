@@ -106,6 +106,7 @@ The notifier also receives every comment as structured JSON, with the document's
 [[folder]]
 path = "~/notes-copies"                  # margin writes copies of the files here, with their pictures
 pages = ["my-project/docs/*"]            # which published files, by repo name and path; * also crosses folders
+conversations = true                     # and every other page with a comment, from its first comment on
 key_command = ["pass", "outline/my-key"] # the Outline key of the person who writes comments in this folder
 ```
 

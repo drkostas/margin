@@ -48,6 +48,7 @@
     [[folder]]                                # optional: copies of published files in a folder that a notes app
     path = "~/notes-copies"                   # shows. A comment written there joins margin's list and Outline
     pages = ["my-project/docs/**"]            # (margin.folder)
+    conversations = true                      # and every other page that has a comment, from its first one on
     key_command = [...]                       # the Outline key of the person who writes comments there
 
     [[repo]]
@@ -106,6 +107,7 @@ class FolderConf:
     path: Path
     pages: list[str]
     key_command: list[str]
+    conversations: bool = False               # also every page that holds a comment, wherever it was written
 
 
 @dataclass
@@ -187,7 +189,8 @@ def load(path: Path = DEFAULT_PATH) -> Config:
         walk_seconds=float(y.get("walk_seconds", 900)), slow_walk_seconds=float(y.get("slow_walk_seconds", 5)),
         api_url=o.get("api_url") or None, check_command=c.get("command") or None,
         check_route=c.get("route") or n.get("fallback_route") or None,
-        folders=[FolderConf(Path(f["path"]).expanduser(), f.get("pages", []), f["key_command"])
+        folders=[FolderConf(Path(f["path"]).expanduser(), f.get("pages", []), f["key_command"],
+                            bool(f.get("conversations", False)))
                  for f in raw.get("folder", [])])
 
 

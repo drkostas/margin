@@ -156,19 +156,22 @@ class Folder:
     # ---- which pages stand here
     def pages(self) -> dict[str, Page]:
         out: dict[str, Page] = {}
+        talked = self.s.commented() if self.conf.conversations else set()
         for row in self.s.pages():
             repo = self.inbox.repos.get(row["repo"])
             if repo is None:
                 continue
-            for rel in ((row["path"],) if row["path"].lower().endswith(".md") else self._readme(repo, row["path"])):
+            has = row["doc_id"] in talked
+            for rel in ((row["path"],) if row["path"].lower().endswith(".md")
+                        else self._readme(repo, row["path"], has)):
                 name = f"{repo.name}/{rel}"
-                if self.wanted(name):
+                if has or self.wanted(name):
                     out[name] = Page(name, row["doc_id"], repo, row["path"], rel)
         return out
 
-    def _readme(self, repo: Repo, key: str) -> tuple[str, ...]:
+    def _readme(self, repo: Repo, key: str, has: bool) -> tuple[str, ...]:
         """The README that is a folder's page. The folder is read only when a page below it could be wanted."""
-        if not any(self.wanted(f"{repo.name}/{key}/{n}") for n in ("README.md", "readme.md")):
+        if not has and not any(self.wanted(f"{repo.name}/{key}/{n}") for n in ("README.md", "readme.md")):
             return ()
         try:
             return tuple(f"{key}/{n}" for n in sorted(os.listdir(repo.path / key)) if n.lower() == "readme.md")[:1]
