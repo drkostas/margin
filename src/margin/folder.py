@@ -125,8 +125,10 @@ class Folder:
         self._outline: Outline | None = None
         self.on_page: set[str] = set()            # comments that stand in a page's file
         self.tried: dict[str, float] = {}         # files in `new` that were not taken: when they were last tried
-        self.whys: dict[str, str] = {}            # and why
-        self.said: dict[str, str] = {}            # why a page could not be copied, as last said
+        # what goes wrong: since when, why, and whether somebody was told. Kept, so a new start does not say it again
+        self.kept = f"trouble:{self.name}:"
+        self.troubles = {r["k"][len(self.kept):]: json.loads(r["v"]) for r in store.with_prefix(self.kept)}
+        self.away: dict[str, str] = {}            # pages that wait for an answer of Outline, and what it said
         self.mark: tuple | None = None
         self.read: dict[str, tuple] = {}          # each page's source as it was when its copy was written
         self.failed: str | None = None
@@ -185,10 +187,33 @@ class Folder:
         try:
             self._look(now, synced)
             self.failed = None
-        except Exception as e:                   # noqa: BLE001 - said once, tried again at the next look
-            if self.failed != str(e):
-                self.failed = str(e)
-                log(f"folder {self.root}: {type(e).__name__}: {e}", err=True)
+            self._fine("look")
+        except Exception as e:                   # noqa: BLE001 - tried again at the next look
+            self.failed = str(e)
+            try:
+                self._trouble("look", _why(e), now, f"margin cannot look into the folder {self.root}, so a comment "
+                              "written there reaches nobody. It tries again every few seconds.")
+            except Exception as also:            # noqa: BLE001 - margin's own list does not answer
+                log(f"folder {self.root}: {_why(e)}, and then {_why(also)}", err=True)
+
+    def _trouble(self, what: str, why: str, now: float, say: str, since: float | None = None) -> None:
+        """Keep that something goes wrong, and tell the fallback route once when it has lasted for PATIENCE."""
+        kept = self.troubles.get(what)
+        t = dict(kept or {"since": since or now, "why": None, "said": False})
+        if t["why"] != why:
+            t["why"] = why
+            log(f"folder {self.root}: {what}: {why}", err=True)
+        tell = not t["said"] and now - t["since"] >= PATIENCE
+        t["said"] = t["said"] or tell
+        if t != kept:
+            self.troubles[what] = t
+            self.s.put(self.kept + what, json.dumps(t))
+        if tell:
+            self.inbox.tell(self.cfg.notify_fallback, f"{say} The reason is that {why}.")
+
+    def _fine(self, what: str) -> None:
+        if self.troubles.pop(what, None):
+            self.s.db.execute("DELETE FROM kv WHERE k=?", (self.kept + what,))
 
     def _look(self, now: float, synced: bool) -> None:
         new = self._new()
@@ -196,15 +221,15 @@ class Folder:
         if not new and not synced and mark == self.mark:
             return
         pages = self.pages()
-        if new:
+        if new or any(k.startswith("file:") for k in self.troubles):
             self.take(new, pages, now)
         if synced or self.mark is None or self.s.comments_mark() != self.mark:
-            self.write_pages(pages)
+            self.write_pages(pages, now)
         self.mark = self.s.comments_mark()
-        self._sweep(new)
+        self._sweep(new, now)
         # ⭐ after the pages, so a person sees at once that margin has the comment, also while Outline is slow
         if self.send(now):
-            self.write_pages(pages)
+            self.write_pages(pages, now)
             self.mark = self.s.comments_mark()
 
     # ---- in
@@ -218,50 +243,52 @@ class Folder:
     def take(self, names: list[str], pages: dict[str, Page], now: float) -> None:
         """Take each file of `new` into the list. An answer can be read before the comment it answers, so what did
         not go in is tried once more after the others."""
-        left = [n for n in names if not self.s.taken(n[:-5].lower())
-                and (now - self.tried.get(n, 0.0) >= AGAIN or n not in self.whys)]
+        left = [n for n in names if not (_id(n) and self.s.taken(_id(n)))
+                and (now - self.tried.get(n, 0.0) >= AGAIN or not self._named(n))]
         for last in (False, True):
             again = []
             for n in left:
                 try:
                     self._one(n, pages, now)
-                    self.whys.pop(n, None)
+                    self._fine(f"file:{_whole(n)}")
                     self.tried.pop(n, None)
-                except NotTaken as e:
+                except Exception as e:           # noqa: BLE001 - one odd file never keeps the others waiting
                     again.append(n)
                     if last:
-                        self._wait(n, str(e), now)
+                        self._wait(n, str(e) if isinstance(e, NotTaken) else f"margin met an error ({_why(e)})", now)
             left = again
-        self.whys = {n: w for n, w in self.whys.items() if n in names}
+        here = {f"file:{_whole(n)}" for n in names}
+        for k in [k for k in self.troubles if k.startswith("file:") and k not in here]:
+            self._fine(k)                        # somebody took the file away
+        whys = {k[len("file:"):]: t["why"] for k, t in self.troubles.items() if k.startswith("file:") and t["said"]}
         report = self.root / "Comments" / "not-taken.json"
-        if self.whys or report.exists():
-            write(report, _json([{"file": n, "why": w} for n, w in sorted(self.whys.items())]))
+        if whys or report.exists():
+            write(report, _json([{"file": n, "why": w} for n, w in sorted(whys.items())]))
+
+    def _named(self, name: str) -> bool:
+        """Whether a file stands in not-taken.json."""
+        return self.troubles.get(f"file:{_whole(name)}", {}).get("said", False)
 
     def _wait(self, name: str, why: str, now: float) -> None:
         try:
-            age = now - (self.root / "Comments" / "new" / name).stat().st_mtime
+            written = os.lstat(self.root / "Comments" / "new" / name).st_mtime
         except OSError:
             return
-        if age < PATIENCE:
-            return
         self.tried[name] = now
-        if self.whys.get(name) != why:
-            self.whys[name] = why
-            log(f"folder {self.root}: {name} is not taken: {why}", err=True)
-            self.inbox.tell(self.cfg.notify_fallback, f"A comment written in the folder {self.root} is not in margin's "
-                            f"list. Its file is Comments/new/{name}, it stays there, and margin tries it again every "
-                            f"minute. The reason is that {why}.")
+        self._trouble(f"file:{_whole(name)}", why, now, f"A comment written in the folder {self.root} is not in "
+                      f"margin's list. Its file is Comments/new/{_whole(name)}, it stays there, and margin tries it "
+                      "again every minute.", since=min(written, now))
 
     def _one(self, name: str, pages: dict[str, Page], now: float) -> None:
-        file, file_id = self.root / "Comments" / "new" / name, name[:-5].lower()
-        if not UUID.fullmatch(file_id):
+        file, file_id = self.root / "Comments" / "new" / name, _id(name)
+        if file_id is None:
             raise NotTaken("its name is not an id")
         try:
             st = os.lstat(file)
             if not stat.S_ISREG(st.st_mode) or st.st_size > LARGEST:
                 raise NotTaken("it is not a small file")
             raw = file.read_bytes().decode()
-            d = json.loads(raw)
+            d = _whole(json.loads(raw))
         except (OSError, ValueError) as e:       # a half written file, mostly
             raise NotTaken(f"it cannot be read ({type(e).__name__})") from None
         if not isinstance(d, dict) or str(d.get("id", "")).lower() != file_id:
@@ -370,7 +397,7 @@ class Folder:
                 self.s.put_place(k, got, p.words, p.before, p.after)
 
     # ---- out: the pages
-    def write_pages(self, pages: dict[str, Page]) -> None:
+    def write_pages(self, pages: dict[str, Page], now: float) -> None:
         commented = self.s.commented()
         syncers: dict[str, tuple[Syncer, dict]] = {}
         for page in pages.values():
@@ -378,13 +405,19 @@ class Folder:
                 syncer = Syncer(self.inbox.o, self.s, page.repo)
                 syncers[page.repo.name] = syncer, syncer.pins()
             syncer, pins = syncers[page.repo.name]
-            file = page.repo.path / (syncer.source(page.key, page.rel) if page.key in pins else page.rel)
             try:
+                file = page.repo.path / (syncer.source(page.key, page.rel) if page.key in pins else page.rel)
                 self._page(page, file, syncer, page.doc_id in commented)
-            except (OSError, UnicodeDecodeError) as e:
-                if self.said.get(page.name) != str(e):
-                    self.said[page.name] = str(e)
-                    log(f"folder {self.root}: {page.name} was not copied: {e}", err=True)
+                self._fine(f"page:{page.name}")
+                self.away.pop(page.name, None)
+            except (OutlineError, *UNREACHABLE) as e:
+                # only where an old comment stands is asked there, so the page waits and nobody has to act
+                if self.away.get(page.name) != str(e):
+                    self.away[page.name] = str(e)
+                    log(f"folder {self.root}: {page.name} waits for Outline: {e}", err=True)
+            except Exception as e:               # noqa: BLE001 - one odd page never keeps the others waiting
+                self._trouble(f"page:{page.name}", _why(e), now, f"margin cannot bring {page.name} up to date in the "
+                              f"folder {self.root}. What stands there is older than the file or its comments.")
 
     def _page(self, page: Page, file: Path, syncer: Syncer, commented: bool) -> None:
         copy = self.root / page.name
@@ -467,13 +500,18 @@ class Folder:
                              for m in (c, *answers.get(c["id"], ()))]})
         return out
 
-    def _sweep(self, names: list[str]) -> None:
+    def _sweep(self, names: list[str], now: float) -> None:
         """Take a file out of `new` once margin has what is in it and the page shows it. What it said is kept in
         margin's list (outgoing.raw)."""
-        for n in names:
-            row = self.s.db.execute("SELECT kind FROM outgoing WHERE id=?", (n[:-5].lower(),)).fetchone()
-            if row and (row["kind"] != "new" or n[:-5].lower() in self.on_page):
-                (self.root / "Comments" / "new" / n).unlink(missing_ok=True)
+        for i, n in ((_id(n), n) for n in names):
+            row = i and self.s.db.execute("SELECT kind FROM outgoing WHERE id=?", (i,)).fetchone()
+            if row and (row["kind"] != "new" or i in self.on_page):
+                try:
+                    (self.root / "Comments" / "new" / n).unlink(missing_ok=True)
+                    self._fine(f"left:{n}")
+                except OSError as e:
+                    self._trouble(f"left:{n}", _why(e), now, f"margin has taken the comment in Comments/new/{n} in the "
+                                  f"folder {self.root}, and it cannot take its file away.")
 
     # ---- out: to Outline
     def send(self, now: float) -> int:
@@ -481,6 +519,8 @@ class Folder:
         again."""
         rows = [r for r in self.s.unsent() if r["folder"] == self.name]
         waiting = {r["comment_id"] for r in rows if r["kind"] == "new"}
+        if any(r["next_at"] <= now for r in rows):
+            self.outline()                       # without the key nothing can go, and that is no one comment's fault
         n = 0
         for r in rows:
             c = self.s.db.execute("SELECT * FROM comment WHERE id=?", (r["comment_id"],)).fetchone()
@@ -489,16 +529,20 @@ class Folder:
                 continue
             try:
                 self._send(r, c)
-            except (OutlineError, *UNREACHABLE) as e:
+            except Exception as e:               # noqa: BLE001 - one odd comment never keeps the others waiting
                 if isinstance(e, OutlineError) and e.status == 401:
                     self._outline = None         # a new key may be there the next time
-                self.s.sent(r["id"], error=str(e)[:300], wait=min(SEND_FIRST * 2 ** min(r["tries"], 10), SEND_MOST))
-                if r["tries"] == 0:
-                    log(f"folder {self.root}: Outline did not take {r['kind']} {r['comment_id']}: {e}", err=True)
-                if not isinstance(e, OutlineError):
+                self.s.sent(r["id"], error=_why(e)[:300], wait=min(SEND_FIRST * 2 ** min(r["tries"], 10), SEND_MOST))
+                if isinstance(e, UNREACHABLE) and not isinstance(e, OutlineError):
+                    if r["tries"] == 0:
+                        log(f"folder {self.root}: Outline did not take {r['kind']} {r['comment_id']}: {e}", err=True)
                     break                        # Outline does not answer: the others wait too
+                self._trouble(f"send:{r['id']}", _why(e), now, f"A comment written in the folder {self.root} stands in "
+                              f"margin's list and on its page, and Outline does not have it. It is {r['kind']} "
+                              f"{r['comment_id']}, and margin sends it again, at the latest once an hour.")
                 continue
             self.s.sent(r["id"])
+            self._fine(f"send:{r['id']}")
             waiting.discard(r["comment_id"])
             n += 1
         return n
@@ -548,6 +592,26 @@ class Folder:
         if r["start"] < head:
             return []
         return places.anchors(places.as_outline(body), (r["start"] - head, r["stop"] - head))
+
+
+def _id(name: str) -> str | None:
+    """The id a file in `new` is named after."""
+    i = name[:-5].lower()
+    return i if UUID.fullmatch(i) else None
+
+
+def _whole(v):
+    """A value from a comment's file without halves of a character. An app that counts as JavaScript does can cut an
+    emoji in two, JSON carries the half without a complaint, and neither SQLite nor Outline takes it."""
+    if isinstance(v, str):
+        return v if v.isascii() else v.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "ignore")
+    if isinstance(v, list):
+        return [_whole(x) for x in v]
+    return {_whole(k): _whole(x) for k, x in v.items()} if isinstance(v, dict) else v
+
+
+def _why(e: Exception) -> str:
+    return _whole(str(e) if isinstance(e, OutlineError) else f"{type(e).__name__}: {e}")
 
 
 def _passage(d: dict) -> Passage | None:

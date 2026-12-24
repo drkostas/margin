@@ -450,3 +450,114 @@ def test_a_page_comes_into_the_folder_with_its_first_comment(desk, key, rel):
     desk.look()
     assert copy.read_text().startswith("# The roof")
     assert (desk.root / "Comments" / "pages" / "home" / f"{rel}.json").exists() and desk.copy.exists()
+
+
+HALF = "\ud83d"
+
+
+@pytest.mark.parametrize("odd", [
+    {"words": "first bed", "before": "\ude00 The ", "after": " holds"}, {"words": f"first {HALF} bed", "before": "", "after": ""},
+    {"text": f"Nice {HALF}"}, {"seen": f"first {HALF} bed"}])
+def test_half_an_emoji_stops_neither_its_comment_nor_the_others(desk, odd):
+    desk.look(synced=True)
+    cid = desk.write(**{"text": "Nice", **odd})
+    good = desk.write(text="A good one about the page.")
+    desk.look()
+    assert {cid, good} <= set(desk.agent.all) and desk.new() == [] and not desk.told
+    assert "Nice" in desk.agent.all[cid]["text"] and HALF not in json.dumps(desk.page(), ensure_ascii=False)
+
+
+def not_taken(desk):
+    f = desk.root / "Comments" / "not-taken.json"
+    return json.loads(f.read_text()) if f.exists() else []
+
+
+def test_an_error_nobody_thought_of_makes_only_its_own_file_wait(desk, monkeypatch):
+    desk.look(synced=True)
+    odd, good = desk.write(text="The odd one."), desk.write(text="A good one.")
+    real, broken = F.Folder._comment, [True]
+
+    def comment(self, file_id, *a):
+        if file_id == odd and broken:
+            raise RuntimeError("something odd")
+        return real(self, file_id, *a)
+    monkeypatch.setattr(F.Folder, "_comment", comment)
+    desk.look()
+    assert good in desk.agent.all and desk.new() == [f"{odd}.json"] and not desk.told and not not_taken(desk)
+    desk.look(later=400)
+    left, = not_taken(desk)
+    assert left["file"] == f"{odd}.json" and "something odd" in left["why"]
+    desk.again()                                                 # a new start does not say it a second time
+    desk.look(later=400)
+    assert len(desk.told) == 1 and "something odd" in desk.told[0][1] and not_taken(desk) == [left]
+    broken.clear()
+    desk.look(later=100)
+    assert odd in desk.agent.all and not_taken(desk) == [] and not desk.folder.troubles
+
+
+def test_a_file_that_somebody_took_away_leaves_the_list(desk):
+    desk.look(synced=True)
+    odd = desk.write(text=" ")
+    desk.look(later=400)
+    assert len(not_taken(desk)) == 1
+    (desk.root / "Comments" / "new" / f"{odd}.json").unlink()
+    desk.look(synced=True)
+    assert not_taken(desk) == [] and not desk.folder.troubles
+
+
+def test_a_comment_that_cannot_be_sent_waits_alone_and_is_said(desk):
+    desk.look(synced=True)
+    odd, good = desk.write(text="The odd one."), desk.write(text="A good one.")
+    real, broken = desk.person.comment_with_id, [True]
+
+    def send(cid, *a, **k):
+        if cid == odd and broken:
+            raise KeyError("something odd")
+        return real(cid, *a, **k)
+    desk.person.comment_with_id = send
+    desk.look()
+    assert good in desk.agent.all and odd not in desk.agent.all and not desk.told
+    assert {c["id"] for t in desk.page()["threads"] for c in t["comments"]} == {odd, good} and desk.new() == []
+    for _ in range(2):
+        desk.store.db.execute("UPDATE outgoing SET next_at=0 WHERE done_at IS NULL")
+        desk.look(synced=True, later=400)
+    assert len(desk.told) == 1 and odd in desk.told[0][1] and "something odd" in desk.told[0][1]
+    broken.clear()
+    desk.store.db.execute("UPDATE outgoing SET next_at=0 WHERE done_at IS NULL")
+    desk.look(synced=True)
+    assert odd in desk.agent.all and not desk.folder.troubles
+
+
+def test_a_page_that_cannot_be_written_waits_alone_and_is_said(desk, monkeypatch):
+    (desk.repo / "docs" / "a.md").write_text("# Another\n\nText.\n")
+    desk.store.save_doc("home", "docs/a.md", "doc-0", "col-1", "", "")
+    real = F.Folder._page
+    monkeypatch.setattr(F.Folder, "_page", lambda self, page, *a: 1 / 0 if page.key == "docs/a.md" else real(self, page, *a))
+    desk.look(synced=True)
+    assert desk.copy.exists() and not desk.told
+    for _ in range(2):
+        desk.look(synced=True, later=400)
+    assert len(desk.told) == 1 and "home/docs/a.md" in desk.told[0][1]
+    monkeypatch.setattr(F.Folder, "_page", real)
+    desk.look(synced=True)
+    assert not desk.folder.troubles and (desk.root / "home" / "docs" / "a.md").exists()
+
+
+def test_a_folder_that_cannot_be_looked_at_is_said_once(desk, monkeypatch):
+    desk.look(synced=True)
+    desk.write(text="Hello.")
+
+    def refuse(_):
+        raise PermissionError(1, "Operation not permitted")
+    with monkeypatch.context() as m:
+        m.setattr(F.os, "listdir", refuse)
+        for later, told in ((5, 0), (200, 0), (200, 1), (400, 1)):
+            desk.now += later
+            desk.folder.look(desk.now)
+            assert desk.folder.failed and len(desk.told) == told
+        desk.again()
+        desk.now += 400
+        desk.folder.look(desk.now)
+    assert len(desk.told) == 1 and "Operation not permitted" in desk.told[0][1]
+    desk.look()
+    assert not desk.folder.troubles and desk.new() == [] and len(desk.agent.all) == 1
