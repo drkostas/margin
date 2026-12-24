@@ -28,7 +28,7 @@ from . import images, links
 from .check import TextCheck
 from .config import ALWAYS_EXCLUDE, Repo
 from .outline import UNREACHABLE, Outline, OutlineError, unreachable
-from .patches import CannotPatch, adopt, apply, plan, spelled_alike, standing
+from .patches import CannotPatch, adopt, apply, plan, spelled_alike, standing, through_empty
 from .store import Store, repo_lock
 
 
@@ -267,7 +267,9 @@ def under_limit(hunks: list[tuple[str, str]], size: int, limit: int | None = Non
 
 #: the answers that are about the piece sent and not about Outline or the key: it is not valid (400), or
 #: Outline failed on it (500). One is set aside and the other pieces go on (Syncer.converge).
-PIECE_REFUSED = (400, 500)
+#: ⚠️ 404 is one of them too. Outline answers 404 to every error of its own whose words hold "not found", also to "The
+#: specified text was not found in the document". A document that is gone answers 404 again when it is read back.
+PIECE_REFUSED = (400, 404, 500)
 
 
 class Syncer:
@@ -779,7 +781,11 @@ class Syncer:
                     # again from what Outline has. It used to end the pass with "find text not present"
                     break
                 expected = apply(current, [(find, repl)])
-                current, refused = self._send(self.o.patch, doc_id, find, repl)
+                before, refused = current, None
+                for piece in filter(None, (through_empty(before, find, repl), (find, repl))):
+                    current, refused = self._send(self.o.patch, doc_id, *piece)
+                    if current != before:
+                        break
                 refusal = refused or refusal
                 if current != expected:
                     if not spelled_alike(current, expected):

@@ -1,0 +1,1 @@
+A change next to an empty paragraph reaches the page. Outline leaves empty paragraphs out of the text it gives, so margin asked for words that Outline did not find. A piece that Outline does not find also no longer stops the rest of the page.

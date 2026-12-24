@@ -7,6 +7,7 @@ or it keeps the old picture, writes the new part as words after it and reports t
 do both.
 """
 import random
+import re
 from pathlib import Path
 
 import pytest
@@ -14,7 +15,7 @@ import pytest
 from margin import cli
 from margin.config import Repo
 from margin.outline import OutlineError
-from margin.patches import ADDRESS, PICTURE, CannotPatch, apply, plan, standing
+from margin.patches import ADDRESS, PICTURE, CannotPatch, apply, plan, standing, through_empty
 from margin.store import Store
 from margin.sync import Syncer, same_text
 from test_images import PNG
@@ -140,14 +141,18 @@ def test_no_patch_ever_begins_or_ends_inside_an_address():
 THREE = "# Page\n\nAlpha one.\n\nBeta one.\n\nGamma one.\n"
 
 
-def test_one_refused_piece_does_not_stop_the_others(tmp_path):
-    o = Outline()
+NOT_FOUND = OutlineError("documents.update", 404, "not_found", "Resource not found")
+
+
+@pytest.mark.parametrize("fault, words", [(INTERNAL, "500 internal_error"), (NOT_FOUND, "404 not_found")])
+def test_one_refused_piece_does_not_stop_the_others(tmp_path, fault, words):
+    o = Outline(fault=fault)
     root, s, doc_id = world(tmp_path, THREE, o)
     o.patch = refuse_near(o, "Beta")
     (root / "page.md").write_text(THREE.replace("one", "two"))
     [(_, _, status, detail)] = s.publish_status(["page.md"])
     assert o.docs[doc_id]["text"] == "Alpha two.\n\nBeta one.\n\nGamma two."
-    assert status == "cannot-patch" and "500 internal_error" in detail
+    assert status == "cannot-patch" and words in detail
     assert "part of this change" in detail and "1 line still differs" in detail and "'Beta two.'" in detail
     tried = o.refused
     s.publish_status(["page.md"])
@@ -190,6 +195,78 @@ def test_an_answer_that_is_not_about_the_piece_ends_the_pass(tmp_path, status):
     assert got == "error" and o.refused == 1
     assert o.docs[doc_id]["text"] == "Alpha one.\n\nBeta one.\n\nGamma two."
     assert "part of this change" in detail and "2 lines still differ" in detail
+
+
+class WithEmptyParagraph(Outline):
+    """Keeps an empty paragraph as Outline does: a backslash on its own line in the text it searches, and a third
+    newline in the text it gives."""
+
+    def __init__(self, before):
+        super().__init__(fault=NOT_FOUND)
+        self.before, self.raw = before, {}
+
+    def patch(self, doc_id, find, text):
+        d = self.docs[doc_id]
+        raw = self.raw.get(doc_id, d["text"])
+        self.sent.append((find, text))
+        if find not in raw:
+            self.refused += 1
+            raise self.fault
+        self.raw[doc_id] = raw = raw.replace(find, text, 1)
+        d["text"] = re.sub(r"(^|\n)\\(\n|$)", "\n\n", raw).strip()
+        return dict(d)
+
+    def leave_empty(self, doc_id):
+        d = self.docs[doc_id]
+        self.raw[doc_id] = d["text"].replace(self.before, "\\\n" + self.before, 1)
+        d["text"] = d["text"].replace(self.before, "\n" + self.before, 1)
+
+
+@pytest.mark.parametrize("new", [
+    THREE.replace("\n\nBeta", "\n\nNew words.\n\nBeta"),        # a part that belongs where the empty paragraph is
+    THREE.replace("Beta one.\n\n", ""),                         # the part after it goes away
+    THREE.replace("one", "two"),                               # words on both sides of it
+    THREE.replace("\n\nBeta", "\n\n## New\n\nWords.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nBeta"),   # a part with a table
+])
+def test_a_change_next_to_an_empty_paragraph_reaches_the_page(tmp_path, new):
+    o = WithEmptyParagraph("Beta one.")
+    root, s, doc_id = world(tmp_path, THREE, o)
+    o.leave_empty(doc_id)
+    s.s.db.execute("update doc set base_outline=?", (o.docs[doc_id]["text"],))
+    (root / "page.md").write_text(new)
+    [(_, _, status, detail)] = s.publish_status(["page.md"])
+    assert status == "ok", detail
+    assert same_text(o.docs[doc_id]["text"], new.partition("\n\n")[2].strip())
+    assert o.refused == 0 and "\\" not in o.raw[doc_id], "a piece was not found, or the empty paragraph's mark stayed"
+    assert not [f for f, _ in o.sent if "Alpha one." in f and "Beta" in f], "the paragraph above was sent with it"
+
+
+def test_a_piece_through_an_empty_paragraph_is_asked_for_in_outlines_own_words():
+    page = "One.\n\n\n## Two\n\nThree.\n\n\n\\\nFour."                 # of two in a row Outline shows the second one
+    assert through_empty(page, "\n\n## Two", "\nNew.\n\n## Two") == ("\\\n## Two", "New.\n\n## Two")
+    assert through_empty(page, "\n\nThree.", "\n\nThird.") is None        # no empty paragraph there
+    assert through_empty(page, "Three.\n\n\n\\\nFour.", "Three.") == ("Three.\n\n\\\n\\\nFour.", "Three.")
+    assert through_empty(page, "not there", "x") is None
+    ends = "a\\\n## Two\n\n\n## Two"
+    assert through_empty(ends, "\n\n\n## Two", "") == ("\n\n\\\n## Two", "")
+
+
+def test_a_document_that_goes_away_during_a_pass_gets_no_more_pieces(tmp_path):
+    o = Outline(fault=NOT_FOUND)
+    root, s, doc_id = world(tmp_path, THREE, o)
+    refuse, real = refuse_near(o, "Gamma"), o.document
+
+    def patch(doc_id, find, text):
+        def gone(doc_id):
+            raise OutlineError("documents.info", 404, "not_found", "Resource not found")
+        o.document = gone
+        return refuse(doc_id, find, text)
+    o.patch = patch
+    (root / "page.md").write_text(THREE.replace("one", "two"))
+    [r] = [r for r in s.run() if r.path == "page.md"]
+    assert r.action == "error" and "404" in r.detail and o.refused == 1
+    assert s.run()[0].action == "deleted-in-outline"
+    o.document = real
 
 
 # ---- what margin link says
