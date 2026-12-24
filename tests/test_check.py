@@ -275,6 +275,47 @@ def test_the_chat_that_writes_a_file_kept_back_is_told(w, tmp_path, monkeypatch)
     assert told[1][1].startswith("This was meant for the route writer, and the notifier refused it.")
 
 
+def test_what_nobody_heard_is_said_again_every_minute_and_after_a_new_start(w, tmp_path, monkeypatch):
+    cfg = load(config(tmp_path, ""))
+    told, answer = [], [1]
+
+    def ran(argv, **kw):
+        told.append(argv[2])
+        if not answer:
+            raise FileNotFoundError(2, "No such file or directory", argv[0])
+        return subprocess.CompletedProcess(argv, answer[0], "", "")
+    w.o.me = lambda: {"id": "u-margin", "name": "Claude"}
+    monkeypatch.setattr("margin.inbox.subprocess.run", ran)
+    inbox = Inbox(cfg, w.o, w.store)
+    assert not inbox.tell_held(cfg.repos[0], "notes.md", "line 5: a leak.") and len(told) == 2     # writer, then triage
+    inbox.say_again(1000.0)
+    inbox.say_again(1030.0)                                      # not at every pass
+    assert len(told) == 4
+    answer.clear()
+    inbox.say_again(1070.0)                                      # nor does a missing program stop the loop
+    answer.append(0)
+    again = Inbox(cfg, w.o, w.store)                             # a margin that was started anew
+    told.clear()
+    again.say_again(1100.0)
+    again.say_again(1200.0)
+    assert len(told) == 1 and "margin did not publish repo/notes.md" in told[0]
+    assert Inbox(cfg, w.o, w.store).unheard == {}
+
+
+def test_what_is_true_no_more_is_not_said_later(w, tmp_path, monkeypatch):
+    cfg = load(config(tmp_path, ""))
+    told = []
+    w.o.me = lambda: {"id": "u-margin", "name": "Claude"}
+    monkeypatch.setattr("margin.inbox.subprocess.run",
+                        lambda argv, **kw: told.append(argv[2]) or subprocess.CompletedProcess(argv, 1, "", ""))
+    inbox = Inbox(cfg, w.o, w.store)
+    inbox.tell_held(cfg.repos[0], "notes.md", "line 5: a leak.")
+    told.clear()
+    inbox.unsay("held:repo/notes.md")                            # the line was taken out, and the file went out
+    inbox.say_again(1000.0)
+    assert told == [] and Inbox(cfg, w.o, w.store).unheard == {}
+
+
 def test_sync_and_status_and_link_on_the_command_line(w, tmp_path, monkeypatch, capsys):
     check = f'[check]\ncommand = {json.dumps([sys.executable, str(w.reader), str(tmp_path / "starts"), "{path}"])}\n'
     path = config(tmp_path, check)

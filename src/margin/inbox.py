@@ -129,6 +129,10 @@ def routed_now(rows, route_of) -> list[dict]:
     return out
 
 
+#: what nobody heard is kept under this, and tried again this often
+UNHEARD, SAY_AGAIN = "unheard:", 60.0
+
+
 class Inbox:
     def __init__(self, cfg: Config, outline: Outline, store: Store):
         self.cfg, self.o, self.s = cfg, outline, store
@@ -137,6 +141,9 @@ class Inbox:
         self.lock = threading.Lock()
         self.held: dict[str, tuple[float, float]] = {}   # route: (when to try again, the wait that was set)
         self.said: dict[str, str] = {}                     # route: the refusal last printed for it
+        # what nobody heard yet: {key: route, text and repository}. Kept, so a new start says it too
+        self.unheard = {r["k"][len(UNHEARD):]: json.loads(r["v"]) for r in store.with_prefix(UNHEARD)}
+        self.asked = float("-inf")                         # when that was last tried
 
     # ---- recording
     def route_of(self, document_id: str) -> str | None:
@@ -464,12 +471,36 @@ class Inbox:
         lead = f"This was meant for the route {route}, and the notifier refused it.\n\n" if route else ""
         return self.notify(fallback, {**msg, "text": lead + text})
 
+    def say(self, key: str, route: str | None, text: str, repo=None) -> bool:
+        """Tell a route something it must hear. ⭐ Said is what somebody heard. What the notifier refuses, while it is
+        started anew for example, is kept under its key and tried again every minute until somebody took it, or
+        until `unsay` says that it is true no more. False while nobody heard it."""
+        try:
+            if self.tell(route, text, repo):
+                self.unsay(key)
+                return True
+        except OSError as e:                     # there is no such program
+            log(f"nobody could be told: {e}", err=True)
+        self.unheard[key] = {"route": route, "text": text, "repo": repo.name if repo else None}
+        self.s.put(UNHEARD + key, json.dumps(self.unheard[key]))
+        return False
+
+    def unsay(self, key: str) -> None:
+        if self.unheard.pop(key, None):
+            self.s.db.execute("DELETE FROM kv WHERE k=?", (UNHEARD + key,))
+
+    def say_again(self, now: float) -> None:
+        if self.unheard and now - self.asked >= SAY_AGAIN:
+            self.asked = now
+            for key, m in list(self.unheard.items()):
+                self.say(key, m["route"], m["text"], self.repos.get(m["repo"]))
+
     def tell_held(self, repo, path: str, detail: str) -> bool:
         """Tell whoever writes a file that the check keeps it back. The route is the one its comments go to."""
         row = self.s.doc(repo.name, path)
         route = (route_for(self.repos, self.s, row["doc_id"]) if row else None) or repo.route_for(path)
-        return self.tell(route, f"margin did not publish {repo.name}/{path}, because the check keeps it back. {detail} "
-                                "All other files went out as always.", repo)
+        return self.say(f"held:{repo.name}/{path}", route, f"margin did not publish {repo.name}/{path}, because the "
+                        f"check keeps it back. {detail} All other files went out as always.", repo)
 
     def notify(self, route: str, msg: dict) -> bool:
         if not self.cfg.notify_command:
@@ -583,6 +614,7 @@ def serve(inbox: Inbox, sync_pass=None, sync_every: float = 60.0, folders=()) ->
                 last_poll = now
             for route in inbox.deliver(now):
                 log(f"delivered a batch to {route}")
+            inbox.say_again(now)
         except Exception as e:
             log(f"loop error: {e}", err=True)
         for f in folders:

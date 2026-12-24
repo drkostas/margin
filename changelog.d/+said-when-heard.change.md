@@ -1,0 +1,1 @@
+A message of margin's own that the notifier refused (a file the check keeps back, a changed copy, a folder that cannot be read) is said again every minute until somebody heard it, also after margin was started anew. Before, a refused one was lost.
