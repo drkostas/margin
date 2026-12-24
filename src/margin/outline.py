@@ -336,7 +336,7 @@ class Outline:
     def comment_with_id(self, comment_id: str, document_id: str, text: str, parent_id: str | None = None,
                         anchor: dict | None = None) -> dict:
         """A comment under an id that was chosen before Outline knew it. `anchor` holds anchorText, anchorPrefix and
-        anchorSuffix. Outline refuses one it does not find (400) and then keeps no comment."""
+        anchorSuffix. Outline refuses one it does not find, with 400 or 404, and then keeps no comment."""
         body = {"id": comment_id, "documentId": document_id, "text": text, **(anchor or {})}
         if parent_id:
             body["parentCommentId"] = parent_id

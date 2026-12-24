@@ -52,7 +52,7 @@ from .inbox import Inbox, log
 from .outline import Outline, OutlineError, UNREACHABLE
 from .places import Passage
 from .store import Store
-from .sync import Syncer
+from .sync import Syncer, split_title
 
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 #: a file that cannot be taken is tried again without a word for this long, because it may be half written, or
@@ -66,8 +66,6 @@ LARGEST = 100_000
 TEXTS = 40
 #: how long a comment Outline did not take waits before it is sent again, twice as long each time
 SEND_FIRST, SEND_MOST = 30.0, 3600.0
-#: how much of the text around the words goes to Outline with them
-NEAR = 30
 
 
 class NotTaken(Exception):
@@ -531,28 +529,22 @@ class Folder:
                 o.comment_with_id(c["id"], c["document_id"], c["text"], anchor=anchor)
                 return
             except OutlineError as e:
-                if e.status != 400:
+                if e.status not in (400, 404):   # 404 is also its answer when it does not find the words
                     raise
         quote = f"> {c['anchor']}\n\n" if c["anchor"] else ""
         o.comment_with_id(c["id"], c["document_id"], quote + c["text"])
 
     def _anchors(self, c) -> list[dict]:
-        """How to tell Outline which words a comment is on. It takes the first place that fits, so the words go alone
-        only when they stand once in the text."""
+        """How to tell Outline which words a comment is on."""
         r = self.s.places(c["document_id"]).get(c["id"])
-        if r is None or r["start"] is None:
+        text = self.s.text_of(c["document_id"], self.s.get(f"placed:{c['document_id']}") or "")
+        if r is None or r["start"] is None or text is None:
             return []
-        text = self.s.text_of(c["document_id"], self.s.get(f"placed:{c['document_id']}") or "") or ""
-        before = re.sub(r"^\S+\s", "", (r["before"] or "").rsplit("\n", 1)[-1][-NEAR:], count=1)
-        after = re.sub(r"\s\S+$", "", (r["after"] or "").split("\n", 1)[0][:NEAR], count=1)
-        flat = " ".join(r["words"].split())
-        out = []
-        for words in dict.fromkeys((r["words"], flat)):
-            out.append({"anchorText": words, "anchorPrefix": before, "anchorSuffix": after})
-            out.append({"anchorText": words, "anchorPrefix": before})
-        if text.count(r["words"]) == 1:
-            out += [{"anchorText": w} for w in dict.fromkeys((r["words"], flat, shown(r["words"])))]
-        return [{k: v for k, v in a.items() if v} for a in out if len(a) == 1 or a.get("anchorPrefix")]
+        body = split_title(text, "")[1]
+        head = text.index(body)                  # the file's first heading is the page's title, outside its text
+        if r["start"] < head:
+            return []
+        return places.anchors(places.as_outline(body), (r["start"] - head, r["stop"] - head))
 
 
 def _passage(d: dict) -> Passage | None:

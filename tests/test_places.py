@@ -1,6 +1,8 @@
 """A comment's place is carried through each change of the text, and is None when it is not sure (margin.places)."""
 import random
 
+import pytest
+
 from margin import places as P
 
 PAGE = """# A garden plan
@@ -214,3 +216,66 @@ def test_a_numbered_heading_keeps_its_number_and_a_code_block_its_language():
         {"type": "paragraph", "content": [words("At 12:30.")]}]}
     assert P.find(text, P.marked(doc, "c1")) == at(text, "6. Head to head")
     assert P.find(text, P.marked(doc, "c2")) == at(text, "12:30")
+
+
+TEXT = """The first bed holds **tomatoes** and `beans`.
+
+This line is broken over
+two lines. See [the guide](https://example.org/g_(1)) and `a*b`, my\\_name and _this_ word.
+
+- Water the beds.
+- [ ] Pull the weeds.
+
+## Water the beds.
+
+| # | plant |
+|---|---|
+| 1 | tomatoes |
+| | 2. beans |
+
+> Water the beds.
+
+```sh
+make **all**
+
+make water
+```
+
+![The two beds](beds.png)
+"""
+
+
+def test_the_text_as_outline_searches_it():
+    plain, at = P.as_outline(TEXT)
+    assert plain == ("\nThe first bed holds tomatoes and beans."
+                     "\nThis line is broken over two lines. See the guide and a*b, my_name and this word."
+                     "\nWater the beds.\nPull the weeds.\nWater the beds."
+                     "\n#\nplant\n1\ntomatoes\n\nbeans\nWater the beds."
+                     "\nmake **all**\n\nmake water\n(image: The two beds)")
+    assert len(at) == len(plain) and at == sorted(at)
+    assert all(TEXT[i] == c for i, c in zip(at, plain) if c not in "\n (:" and i != TEXT.index("![The"))
+
+
+@pytest.mark.parametrize("words,copy,first", [
+    ("**tomatoes** and `beans`", 0, {"anchorText": "tomatoes and beans"}),
+    ("over\ntwo lines", 0, {"anchorText": "over two lines"}),
+    ("Water the beds.", 1, None), ("Water the beds.", 2, None), ("tomatoes", 1, None),
+    ("beds.\n- [ ] Pull", 0, {"anchorText": "beds.\nPull"}),
+])
+def test_an_anchor_names_one_place(words, copy, first):
+    i = -1
+    for _ in range(copy + 1):
+        i = TEXT.index(words, i + 1)
+    read = P.as_outline(TEXT)
+    forms = P.anchors(read, (i, i + len(words)))
+    assert forms and (first is None or forms[0] == first)
+    for f in forms:
+        before, after = f.get("anchorPrefix", ""), f.get("anchorSuffix", "")
+        whole = before + f["anchorText"] + after
+        assert read[0].count(whole) == 1 and read[1][read[0].index(whole) + len(before)] in range(i, i + 3)
+    assert first or all("anchorPrefix" in f or "anchorSuffix" in f for f in forms)
+
+
+def test_words_that_are_only_marks_have_no_anchor():
+    i = TEXT.index("|---|---|")
+    assert P.anchors(P.as_outline(TEXT), (i, i + 9)) == []

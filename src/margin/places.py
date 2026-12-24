@@ -305,3 +305,91 @@ def from_utf16(text: str, offset: int) -> int:
     """The offset here of an offset that JavaScript counted."""
     head = text[:max(0, offset)].encode("utf-16-le", "surrogatepass")[:2 * max(0, offset)]
     return len(head.decode("utf-16-le", "ignore"))
+
+
+_FENCE = re.compile(r"[ \t]*(`{3,}|~{3,})")
+_RULE = re.compile(r"[ \t]*\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)*\|?[ \t]*$|[ \t]*(?:\*[ \t]*){3,}$")
+_OPENS = re.compile(r"[ \t]*(?:>[ \t]?)*[ \t]*(?:(?:[-+*]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)?(?:#{1,6}[ \t]+)?")
+_CELL = re.compile(r"(?:\\.|[^|\\])+")
+_INLINE = re.compile(r"""(?P<image>!\[(?P<alt>[^\]]*)\]\([^)]*\))
+                      |(?P<link>\]\([^()\s]*(?:\([^()\s]*\)[^()\s]*)*(?:\s+"[^"]*")?\))
+                      |(?P<code>(?P<tick>`+)(?P<inner>.+?)(?<!`)(?P=tick)(?!`))
+                      |\\(?P<char>[!-/:-@\[-`{-~])
+                      |(?P<mark>\[(?=[^\]]*\]\()|\*{1,3}(?=\S)|(?<=\S)\*{1,3}
+                               |(?<!\w)_{1,3}(?=[^\s_](?:[^_\n]*[^\s_])?_)|(?<=\S)_{1,3}(?!\w)|~~)
+                      |(?P<plain>[^\\*_`~\[\]!]+|.)""", re.X)
+#: how much text on each side of the words is given to Outline, the least that names one place
+_SIDES = (0, 30, 60, 120, 240)
+
+
+def as_outline(text: str) -> tuple[str, list[int]]:
+    """The text as Outline searches it: no marks, and one line break between two blocks, where a list line and a
+    table cell is a block of its own. With it, for each character, its offset in the text that came in."""
+    out: list[str] = []
+    at: list[int] = []
+
+    def put(s: str, i: int, step: int = 1) -> None:
+        out.append(s)
+        at.extend(range(i, i + len(s)) if step else [i] * len(s))
+
+    def inline(a: int, b: int) -> None:
+        for m in _INLINE.finditer(text, a, b):
+            i = m.start()
+            if m["image"]:
+                put(f"(image: {m['alt']})" if m["alt"] else "(image)", i, 0)
+            elif m["code"]:
+                put(m["inner"], m.start("inner"))
+            elif m["char"]:
+                put(m["char"], i + 1)
+            elif m["plain"]:
+                put(m["plain"], i)
+
+    fence, inside, i = "", False, 0            # `inside` is a paragraph that the next line may continue
+    for line in text.splitlines(keepends=True):
+        a, b = i, i + len(line.rstrip())
+        i += len(line)
+        mark = _FENCE.match(line)
+        if fence:
+            if mark and mark[1].startswith(fence):
+                fence = ""
+            else:
+                put("\n", a)
+                put(text[a:b], a)
+        elif mark:
+            fence, inside = mark[1], False
+        elif a == b or _RULE.match(line.rstrip()):
+            inside = False
+        elif line.lstrip().startswith("|"):
+            inside = False
+            for cell in _CELL.finditer(text, text.index("|", a), b):
+                put("\n", cell.start())
+                inline(cell.start() + len(_OPENS.match(cell.group().rstrip())[0]), cell.start() + len(cell.group().rstrip()))
+        else:
+            opens = _OPENS.match(line)[0]
+            put(" " if inside and not opens.strip() else "\n", a)
+            inline(a + len(opens), b)
+            inside = "#" not in opens
+    return "".join(out), at
+
+
+def anchors(read: tuple[str, list[int]], place: tuple[int, int]) -> list[dict]:
+    """How to tell Outline which words a place holds, in a text that as_outline read. It takes the first copy of
+    the words that fits, so each form here names one place in the whole text, and there is no form when that
+    cannot be done."""
+    plain, at = read
+    i, j = bisect.bisect_left(at, place[0]), bisect.bisect_left(at, place[1])
+    while i < j and plain[i].isspace():
+        i += 1
+    while i < j and plain[j - 1].isspace():
+        j -= 1
+    if i == j:
+        return []
+    words = plain[i:j]
+    for n in _SIDES:
+        before, after = plain[max(0, i - n):i], plain[j:j + n]
+        forms = [f for f in ((before, after), (before, ""), ("", after))
+                 if plain.count(f[0] + words + f[1]) == 1]
+        if forms:
+            break
+    return [{k: v for k, v in (("anchorText", words), ("anchorPrefix", b), ("anchorSuffix", a)) if v}
+            for b, a in dict.fromkeys(forms)]

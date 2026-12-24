@@ -324,15 +324,15 @@ def test_a_try_whose_answer_was_lost_is_not_sent_twice(desk):
 
 
 def test_words_outline_does_not_find_stand_above_the_comment_there(desk):
-    desk.person.refuse = [400] * 4
+    desk.person.refuse = [404]                                   # what Outline 1.12 says when it does not find them
     cid = desk.on("**tomatoes** and basil", text="Which kind?")
     desk.look()
     assert desk.agent.all[cid]["text"] == "> tomatoes and basil\n\nWhich kind?" and desk.person.asked[-1][1] is None
     first = desk.person.asked[0][1]
-    assert first["anchorText"] == "**tomatoes** and basil" and first["anchorPrefix"].endswith("bed holds ")
+    assert first == {"anchorText": "tomatoes and basil"}         # as Outline shows them, and they stand once
     # words that stand twice are never sent without what stands around them
     desk.person.asked.clear()
-    desk.person.refuse = [400] * 2
+    desk.person.refuse = [400] * 3
     desk.on("Water the beds in the evening.", 1)
     desk.look()
     assert all(a is None or "anchorPrefix" in a or "anchorSuffix" in a for _, a in desk.person.asked)
