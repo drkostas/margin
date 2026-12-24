@@ -105,6 +105,13 @@ class Store:
     def doc(self, repo: str, path: str):
         return self.db.execute("SELECT * FROM doc WHERE repo=? AND path=?", (repo, path)).fetchone()
 
+    def doc_id(self, repo: str, path: str) -> str | None:
+        """The id of the document a path has in Outline now, or None. It reads no text, because a pass asks this for
+        every link of every page."""
+        r = self.db.execute("SELECT doc_id FROM doc WHERE repo=? AND path=? "
+                            "AND status NOT IN ('missing-file', 'deleted-in-outline')", (repo, path)).fetchone()
+        return r["doc_id"] if r else None
+
     def doc_by_id(self, doc_id: str):
         return self.db.execute("SELECT * FROM doc WHERE doc_id=?", (doc_id,)).fetchone()
 
