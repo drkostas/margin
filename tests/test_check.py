@@ -316,6 +316,32 @@ def test_what_is_true_no_more_is_not_said_later(w, tmp_path, monkeypatch):
     assert told == [] and Inbox(cfg, w.o, w.store).unheard == {}
 
 
+def test_a_check_that_works_again_is_not_said_to_be_broken_later(w, tmp_path, monkeypatch):
+    check = f'[check]\ncommand = {json.dumps([sys.executable, str(w.reader), str(tmp_path / "starts"), "{path}"])}\nroute = "keeper"\n'
+    path, told, given = config(tmp_path, check), [], []
+    w.o.me = lambda: {"id": "u-margin", "name": "Claude"}
+    w.o.wait_ready = lambda log=None: None
+    monkeypatch.setattr(cli, "connect", lambda cfg: w.o)
+    monkeypatch.setattr(cli, "ensure_webhook", lambda cfg, o: "webhook")
+    monkeypatch.setattr(cli, "serve", lambda inbox, sync_pass, **_: given.extend([inbox, sync_pass]))
+    monkeypatch.setattr(Inbox, "notify", lambda self, route, msg: told.append(msg["text"]) and False)      # it refuses
+    monkeypatch.setattr(Inbox, "place", lambda self, doc_id: None)
+    w.reader.write_text("import sys; sys.exit(1)")
+    w.file("# Plan\n\nA plan.\n", "plan.md")
+    assert cli.main(["--config", str(path), "serve"]) == 0
+    inbox, one_pass = given
+    one_pass()
+    assert list(inbox.unheard) == ["check"] and "could not run" in told[0]
+    one_pass()
+    inbox.say_again(1000.0)
+    assert list(inbox.unheard) == ["check"]                      # still broken, so it stays to be said
+    w.reader.write_text(READER)
+    one_pass()
+    told.clear()
+    inbox.say_again(2000.0)
+    assert told == [] and inbox.unheard == {}
+
+
 def test_sync_and_status_and_link_on_the_command_line(w, tmp_path, monkeypatch, capsys):
     check = f'[check]\ncommand = {json.dumps([sys.executable, str(w.reader), str(tmp_path / "starts"), "{path}"])}\n'
     path = config(tmp_path, check)
