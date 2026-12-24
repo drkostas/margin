@@ -76,6 +76,28 @@ def apply(text: str, patches: list[Patch]) -> str:
     return text
 
 
+def through_empty(current: str, find: str, repl: str) -> Patch | None:
+    r"""The same piece in the words Outline itself searches, when `find` touches an empty paragraph; None when it
+    touches none. ⛔ Outline gives a document's text with its empty paragraphs taken out: one is a line with only a
+    backslash in the text it searches, and a third newline in the text it hands out. So a piece that crosses one is
+    never found there, and the words after it could not change. Newlines both sides begin with are left off, so the
+    block above, and the comments in it, are not touched. A third newline can also be a gap in a list, where the words
+    as they were are the right ones, so the caller tries both."""
+    at = current.find(find)
+    if at < 0:
+        return None
+    run, out = 0, []
+    for c in current[len(current[:at].rstrip("\n")):at + len(find)]:
+        run = run + 1 if c == "\n" else 0
+        out.append("\\\n" if run > 2 else c)
+    raw = "".join(out[len(out) - len(find):])
+    if raw == find:
+        return None
+    while raw.startswith("\n") and repl.startswith("\n"):
+        raw, repl = raw[1:], repl[1:]
+    return (raw, repl) if raw not in current else None      # a line that ends in a backslash reads the same
+
+
 def standing(before: str, now: str, target: str) -> str:
     """What is on a document that could not be made to say `target`, in words a person reads: none of the change,
     part of it with how many lines still differ and where the first one is, or all of it. `before` is its text before
