@@ -10,6 +10,10 @@ Three things, each safe to run again:
    moves a document, or changes a collection, would break the folder structure margin mirrors.
 
 Both JSON files are backed up once per run before they are rewritten, atomically.
+
+`--no-mcp` leaves ~/.claude.json alone, for a person who keeps the list of MCP servers in another way (a set for each
+project, for example). A server registered there starts in every session. The headers script is still written, so an
+entry kept elsewhere can use it, and the destructive tools are still denied. margin's own commands need no MCP server.
 """
 from __future__ import annotations
 
@@ -42,7 +46,7 @@ def _rewrite(path: Path, change) -> bool:
     return True
 
 
-def setup(cfg: Config, home: Path | None = None, name: str = "outline") -> list[str]:
+def setup(cfg: Config, home: Path | None = None, name: str = "outline", mcp: bool = True) -> list[str]:
     home = home or Path.home()
     done = []
 
@@ -75,7 +79,7 @@ def setup(cfg: Config, home: Path | None = None, name: str = "outline") -> list[
     def add_server(d):
         d.setdefault("mcpServers", {})[name] = {"type": "http", "url": url,
                                                "headersHelper": str(helper)}
-    if _rewrite(home / ".claude.json", add_server):
+    if mcp and _rewrite(home / ".claude.json", add_server):
         done.append(f"MCP server '{name}' registered at {url}")
 
     # 3. deny the destructive tools

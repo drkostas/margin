@@ -73,6 +73,7 @@ margin resolve <comment-id>
 margin thread <comment-id>
 margin link docs/plan.md     # publish these files now and print a Markdown link to each
 margin setup-claude          # link the skill, register Outline's MCP, deny its destructive tools
+margin setup-claude --no-mcp # the same without registering the MCP server, which every session would start
 ```
 
 A batch looks like this.

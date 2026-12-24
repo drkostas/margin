@@ -89,7 +89,9 @@ def run(argv: list[str] | None = None) -> int:
     p.add_argument("files", nargs="+")
     p.add_argument("--undo", action="append", default=[],
                    help="text from a part of their edit the person agreed to undo (repeatable)")
-    sub.add_parser("setup-claude")
+    p = sub.add_parser("setup-claude", help="wire margin and Outline into Claude Code; safe to run again")
+    p.add_argument("--no-mcp", action="store_true",
+                   help="do not register Outline's MCP server in ~/.claude.json, where every session starts it")
     sub.add_parser("anchors", help="record where each older comment's passage sits in its document")
     p = sub.add_parser("pinch-check", help="pinch a fold page on an Android phone over adb and judge each pinch")
     p.add_argument("page", help="the fold page (margin fold --html)")
@@ -137,7 +139,7 @@ def run(argv: list[str] | None = None) -> int:
     cfg = load(Path(a.config).expanduser())
     if a.cmd == "setup-claude":
         from .claude import setup
-        for line in setup(cfg):
+        for line in setup(cfg, mcp=not a.no_mcp):
             print(line)
         return 0
     o = connect(cfg)
