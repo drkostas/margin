@@ -19,11 +19,12 @@ from __future__ import annotations
 import difflib
 import fnmatch
 import hashlib
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from . import images
+from . import images, links
 from .config import ALWAYS_EXCLUDE, Repo
 from .outline import UNREACHABLE, Outline, OutlineError, unreachable
 from .patches import CannotPatch, adopt, apply, plan, spelled_alike, standing
@@ -38,6 +39,15 @@ class Result:
 
 
 TITLE_MAX = 100     # Outline refuses a longer title with a 400
+
+
+def unpublished_words(refs: list[str], shown: int = 5) -> str:
+    """The links that lead to a file margin does not publish, in words."""
+    if not refs:
+        return ""
+    more = f" and {len(refs) - shown} more" if len(refs) > shown else ""
+    return (f"{len(refs)} {'link leads' if len(refs) == 1 else 'links lead'} to a file that is not published and "
+            f"{'stays' if len(refs) == 1 else 'stay'} as written: {', '.join(refs[:shown])}{more}")
 
 
 def loose(text: str) -> str:
@@ -217,6 +227,18 @@ def outline_edit(base: str, current: str) -> tuple[list[str], list[str]]:
 REPLACED = "replaced: no person had edited it and it had no comments"
 
 
+#: ⭐ A PAGE WITH MORE CHANGED LINES THAN THIS IS SENT WHOLE, WHEN A REPLACE CAN LOSE NOTHING (Syncer.replaceable). Each
+#: patch is one call, one revision and one event in Outline, so a page whose 300 links all lead somewhere else would
+#: take 300 of each, where one replace does the same. A page with a comment or a person's edit is always patched.
+MANY_LINES = 20
+
+
+def lines_changed(current: str, target: str) -> int:
+    """How many lines of the target the document does not have yet."""
+    have = set(current.split("\n"))
+    return sum(line not in have for line in target.split("\n"))
+
+
 #: how many canonical texts are kept. One is stored per version of a file and is read again only
 #: while that version is current, so older ones were only filling the store.
 CANON_KEEP = 300
@@ -249,8 +271,9 @@ PIECE_REFUSED = (400, 500)
 
 class Syncer:
     def __init__(self, outline: Outline, store: Store, repo: Repo, full: bool = False, walk: bool = True,
-                 slow_walk_seconds: float = 5.0):
+                 slow_walk_seconds: float = 5.0, repos: list[Repo] | None = None):
         self.o, self.s, self.repo = outline, store, repo
+        self.repos = repos or [repo]        # every repo margin publishes, so a link can lead into another one
         self.full = full        # also fetch documents whose file did not change
         # False: re-read only the files margin already publishes (known), no walk for new ones
         self.walk = walk
@@ -258,6 +281,8 @@ class Syncer:
         self._collection: str | None = None
         #: each document this syncer began to change: its text before, and the text it should have
         self._sent: dict[str, tuple[str, str]] = {}
+        #: the links of each page this syncer read that lead to no document, as written
+        self.unpublished: dict[str, list[str]] = {}
 
     # ---- the collection and the scratch draft
     @property
@@ -322,6 +347,69 @@ class Syncer:
                 self.s.put(key, url)
             urls[ref] = url
         return images.point(body, urls)
+
+    # ---- links to other published files
+    def _document(self, rel: str) -> tuple[str, str] | None:
+        """(repo, key) of the document a path leads to, the path relative to this repo. A file outside this repo, or
+        one it does not publish, is looked for in the other repos."""
+        ways = [(self.repo.name, rel)]
+        full = os.path.normpath(os.path.join(self.repo.path, rel))
+        for other in self.repos:
+            if other.name != self.repo.name:
+                inside = os.path.relpath(full, other.path).replace(os.sep, "/")
+                ways.append((other.name, inside))
+        for name, path in ways:
+            if path == "." or path.startswith(".."):
+                continue
+            parent, _, last = path.rpartition("/")
+            key = parent if parent and last.lower() == "readme.md" else path
+            if self.s.doc_id(name, key):
+                return name, key
+        return None
+
+    def leads(self, key: str, src: str | None, body: str) -> dict[str, str]:
+        """{link as written: its address in Outline} for each link of a page that leads to a document. The other
+        links to files stay as they are and are kept in `unpublished`."""
+        if not src:
+            return {}
+        folder = PurePosixPath(src).name.lower() == "readme.md" and PurePosixPath(key).name.lower() != "readme.md"
+        here = key if folder else key.rpartition("/")[0]
+        where, nowhere = {}, []
+        for ref in links.refs(body):
+            path, section = links.parts(ref)
+            if not path:                                  # a section of the page itself
+                at = links.section(body, section) if section else None
+                if at:
+                    where[ref] = f"#{at}"
+                continue
+            hit = self._document(links.target(here, path))
+            if hit is None:
+                nowhere.append(ref)
+                continue
+            address = f"/doc/{self.s.doc_id(*hit)}"
+            if section:
+                # the other page as it was last published, which is what the reader finds behind the link
+                there = split_title(links.without_digest(self.s.doc(*hit)["base_repo"] or ""), "")[1]
+                at = links.section(there, section)
+                address += f"#{at}" if at else ""
+            where[ref] = address
+        self.unpublished[key] = nowhere
+        return where
+
+    def links_to_nothing(self, rel: str) -> str:
+        """The links of a file just published that lead to no document, in words."""
+        parent, _, last = rel.rpartition("/")
+        return unpublished_words(self.unpublished.get(parent if parent and last.lower() == "readme.md" else rel) or [])
+
+    def _unsaid(self, key: str) -> str:
+        """The page's links that lead to no document, in words, once for each set of them; "" when that was said."""
+        refs = self.unpublished.get(key) or []
+        said = f"unpublished:{self.repo.name}:{key}"
+        now = "\n".join(refs)
+        if (self.s.get(said) or "") == now:
+            return ""
+        self.s.put(said, now)
+        return unpublished_words(refs)
 
     # ---- one pass
     def run(self) -> list[Result]:
@@ -440,8 +528,9 @@ class Syncer:
             file = self.repo.path / self.source(key, src)
             text = file.read_text(errors="replace")
             title, body = split_title(text, PurePosixPath(key).name)
-            ident = text + images.digest(body, file.parent)
-            after = self.o.replace(row["doc_id"], self.resolve(body, file.parent, row["doc_id"]))
+            where = self.leads(key, self.source(key, src), body)
+            ident = text + images.digest(body, file.parent) + links.digest(where)
+            after = self.o.replace(row["doc_id"], links.swap(self.resolve(body, file.parent, row["doc_id"]), where.get))
             self.s.save_doc(self.repo.name, key, row["doc_id"], row["collection_id"],
                             ident, after["text"], "ok",
                             "the file replaced the document (no person had edited it, no comments)",
@@ -496,7 +585,8 @@ class Syncer:
                                               "last sync; margin link publishes the file")
             file = self.repo.path / src
             title, body = split_title(file.read_text(errors="replace"), PurePosixPath(key).name)
-            target = self.canonical(self.resolve(body, file.parent, row["doc_id"]))
+            plain = self.resolve(body, file.parent, row["doc_id"])
+            target = self.canonical(links.swap(plain, self.leads(key, src, body).get))
             agreed = [u for u in undo if u.strip()]
             if agreed:
                 # a hunk the person agreed to undo is left out whole: its new lines and the lines
@@ -510,6 +600,10 @@ class Syncer:
                 added, removed = outline_edit(row["base_outline"], current)
             have = {line.strip() for line in target.splitlines()}
             missing = [line for line in added if line.strip() not in have]
+            if missing:
+                # a line they changed while its link still was the file's path: the same line, spelled as it was then
+                have |= {line.strip() for line in self.canonical(plain).splitlines()}
+                missing = [line for line in missing if line.strip() not in have]
             kept = [line for line in removed if line.strip() in have]
             if missing or kept:
                 said = [f"lacks {m.strip()[:80]!r}" for m in missing[:3]]
@@ -754,8 +848,10 @@ class Syncer:
         title, body = split_title(text, fallback)
         title = clamp_title(title)
         base = (self.repo.path / src).parent if src else self.repo.path
-        # what margin compares: the file, plus each picture's content (a changed picture is a change)
-        ident = text + images.digest(body, base)
+        # what margin compares: the file, plus each picture's content (a changed picture is a change) and the
+        # document each link leads to (a page that names a file published later than itself is published again)
+        where = self.leads(key, src, body)
+        ident = text + images.digest(body, base) + links.digest(where)
         row = self.s.doc(self.repo.name, key)
         size = len(body)
         if row is not None and row["text_len"] != size:
@@ -769,13 +865,14 @@ class Syncer:
             # a picture is attached to its document, so a document with pictures is made first
             # and filled once it has an id (it is new: no comment can be anchored in it yet)
             pics = images.local(body, base)
-            doc = self.o.create_document(self.collection, title, "" if pics else body,
+            linked = links.swap(body, where.get)
+            doc = self.o.create_document(self.collection, title, "" if pics else linked,
                                          self._parent_id(key))
             if pics:
-                doc = self.o.replace(doc["id"], self.resolve(body, base, doc["id"]))
+                doc = self.o.replace(doc["id"], self.resolve(linked, base, doc["id"]))
             self.s.save_doc(self.repo.name, key, doc["id"], self.collection, ident, doc["text"],
                             updated_at=doc.get("updatedAt"))
-            return Result(key, "created")
+            return Result(key, "created", self._unsaid(key))
 
         repo_changed = ident != row["base_repo"]
         failed_key = f"failed:{row['doc_id']}"
@@ -795,7 +892,7 @@ class Syncer:
                 self.s.put(tried_key, ident)
                 doc = self.o.document(row["doc_id"])
                 if self.replaceable(row["doc_id"], doc):
-                    body = self.resolve(body, base, row["doc_id"])
+                    body = self.resolve(links.swap(body, where.get), base, row["doc_id"])
                     self.o.replace(row["doc_id"], body)
                     return self._finish(key, row, ident, title, doc["title"], self.canonical(body), REPLACED)
             return Result(key, "cannot-patch", row["detail"] if "detail" in row.keys() else None)
@@ -834,7 +931,8 @@ class Syncer:
         current = doc["text"]
         outline_changed = current != row["base_outline"] and self.edited_since(row, doc)
 
-        if outline_changed and repo_changed:
+        # a link that leads somewhere else now is no change anybody made in the file
+        if outline_changed and links.without_digest(ident) != links.without_digest(row["base_repo"] or ""):
             self.s.mark(self.repo.name, key, "conflict",
                         "both the file and the Outline document changed since the last sync")
             self.s.put(refused_key, ident)
@@ -857,13 +955,16 @@ class Syncer:
                 self.s.seen_updated_at(self.repo.name, key, doc["updatedAt"])
             return Result(key, "unchanged")
 
-        body = self.resolve(body, base, row["doc_id"])
+        body = self.resolve(links.swap(body, where.get), base, row["doc_id"])
         target = self.canonical(body)
         self._sent[key] = (current, target)
         replaced = None
         try:
             if not current.strip():
                 self.o.replace(row["doc_id"], body)      # an empty document cannot hold a comment
+            elif lines_changed(current, target) > MANY_LINES and self.replaceable(row["doc_id"], doc):
+                self.o.replace(row["doc_id"], body)
+                replaced = REPLACED
             else:
                 self.converge(row["doc_id"], current, target)
         except CannotPatch as e:
@@ -930,4 +1031,5 @@ class Syncer:
         self.s.save_doc(self.repo.name, key, row["doc_id"], row["collection_id"],
                         ident if status == "ok" else row["base_repo"], after, status, detail,
                         updated_at=after_doc.get("updatedAt"))
-        return Result(key, "patched" if status == "ok" else "drift", detail or "")
+        said = ". ".join(x for x in (detail, self._unsaid(key)) if x)
+        return Result(key, "patched" if status == "ok" else "drift", said)

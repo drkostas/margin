@@ -57,6 +57,11 @@ refer to it by a relative path, `![What it shows](shots/name.png)`. margin uploa
 document and keeps it in sync; a changed picture republishes the document. Never paste an
 Outline attachment address into a file.
 
+To point at another published file, link it by its path as you would for GitHub, `[the plan](../plans/next.md)`
+or `[the plan](../plans/next.md#steps)`. margin turns the path into the document's address in Outline and
+leaves the file as it is, also when the other file is published later. `margin link` names each link that
+leads to a file it does not publish. Never paste an Outline address into a file for this.
+
 Do not put a link or a code span inside bold text, as in `**A follow-up, [#581](url).**`. Outline
 rewrites it as `**A follow-up,** [**#581**](url)**.**`, so the document can never equal the file and
 every update of it fails. Put the link after the bold label: `**A follow-up.** [#581](url)`.

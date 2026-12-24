@@ -151,7 +151,7 @@ def run(argv: list[str] | None = None) -> int:
             if names and repo.name not in names:
                 continue
             for r in Syncer(o, store, repo, full=full, walk=walk,
-                            slow_walk_seconds=cfg.slow_walk_seconds).run():
+                            slow_walk_seconds=cfg.slow_walk_seconds, repos=cfg.repos).run():
                 if not quiet or r.action != "unchanged":
                     out.append((repo.name, r))
         return out
@@ -256,8 +256,8 @@ def run(argv: list[str] | None = None) -> int:
             by_repo.setdefault((hit[0].name, hit[2]), (hit[0], []))[1].append(hit[1])
         author = cfg.author()            # the comments on what you link come back to you
         for (name, root), (repo, rels) in by_repo.items():
-            got = {rel: (d, st, det)
-                   for rel, d, st, det in Syncer(o, store, repo).publish_status(rels, root)}
+            syncer = Syncer(o, store, repo, repos=cfg.repos)
+            got = {rel: (d, st, det) for rel, d, st, det in syncer.publish_status(rels, root)}
             for rel, (d, _, _) in got.items():
                 if d and author:
                     store.put(f"author:{d['id']}", author)
@@ -265,6 +265,9 @@ def run(argv: list[str] | None = None) -> int:
                 d, status, detail = got.get(rel, (None, "", ""))
                 if d and status == "ok":
                     print(f"[{d['title']}]({doc_url(cfg.url, d)})")
+                    nowhere = syncer.links_to_nothing(rel)
+                    if nowhere:
+                        print(f"  in {rel}, {nowhere}", file=sys.stderr)
                 elif d:
                     # The document exists but does not say what the file says. A link printed here
                     # read as "published" and a chat reported a section that never reached Outline.
@@ -313,7 +316,7 @@ def run(argv: list[str] | None = None) -> int:
                 print(f"refused: {f} is in no configured repo", file=sys.stderr)
                 bad = 1
                 continue
-            s = Syncer(o, store, hit[0])
+            s = Syncer(o, store, hit[0], repos=cfg.repos)
             if a.cmd == "accept-file":
                 r = s.accept_file(hit[1], hit[2])
             else:
