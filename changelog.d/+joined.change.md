@@ -1,0 +1,1 @@
+A new setting of a repository, `joined`, names folders whose files are published as one page together, for example a change log with one file for each entry. A file that the check keeps back is left out of the page, and the others still go out.

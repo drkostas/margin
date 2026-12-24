@@ -88,6 +88,18 @@ class Repo:
     exclude: list[str] = field(default_factory=list)
     route: str = ""
     routes: dict[str, str] = field(default_factory=dict)
+    joined: list[str] = field(default_factory=list)      # folders whose files are one page together
+
+    def join(self, path: str) -> str | None:
+        """The joined folder a file stands in (directly, not in a folder below it), or None."""
+        folder = path.rpartition("/")[0]
+        return folder if folder in self.joined else None
+
+    def key(self, path: str) -> str:
+        """The document a published file is on: a joined folder's for each file in it, a folder's for its README,
+        else its own."""
+        parent, _, name = path.rpartition("/")
+        return parent if parent and (parent in self.joined or name.lower() == "readme.md") else path
 
     def route_for(self, path: str) -> str:
         """The route for a repo-relative path: the longest matching prefix, else the repo's."""
@@ -170,7 +182,8 @@ def load(path: Path = DEFAULT_PATH) -> Config:
     o, i, b, n, y, c = (raw.get(k, {}) for k in ("outline", "intake", "batch", "notify", "sync", "check"))
     repos = [Repo(name=r["name"], path=Path(r["path"]).expanduser(),
                   include=r.get("include", ["**/*.md"]), exclude=r.get("exclude", []),
-                  route=r.get("route", r["name"]), routes=r.get("routes", {}))
+                  route=r.get("route", r["name"]), routes=r.get("routes", {}),
+                  joined=[f.strip("/") for f in r.get("joined", [])])
              for r in raw.get("repo", [])]
     names = [r.name for r in repos]
     if len(names) != len(set(names)):

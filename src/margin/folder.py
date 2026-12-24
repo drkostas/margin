@@ -162,7 +162,7 @@ class Folder:
         talked = self.s.commented() if self.conf.conversations else set()
         for row in self.s.pages():
             repo = self.inbox.repos.get(row["repo"])
-            if repo is None:
+            if repo is None or row["path"] in repo.joined:      # many files on one page: there is no one file to copy
                 continue
             has = row["doc_id"] in talked
             for rel in ((row["path"],) if row["path"].lower().endswith(".md")

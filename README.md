@@ -62,11 +62,14 @@ name = "my-project"                      # the Outline collection
 path = "~/code/my-project"
 exclude = ["vendor/**"]
 route = "my-project"                     # passed to the notifier as {route}
+joined = ["changelog.d"]                 # optional: folders whose files are published as one page together
 ```
 
 When `[notify]` has no command, margin prints each batch.
 
 `[check]` names a program that reads a file's text on standard input before margin sends it, for example one that looks for passwords and keys. Exit 0 publishes the file. Exit 3 keeps it back. margin then tells the file's route what the program printed, leaves the document as it was, and publishes every other file as always. Any other end means that nobody read the text. margin publishes the file, says so once to the check's route, and reads the file again as soon as the program answers. The program is started once for each new version of a file, so a pass in which nothing changed starts nothing.
+
+A folder in `joined` is one page. The page has the text of the folder's README.md, if there is one, and then every other markdown file in the folder, in the order of the file names. It fits a folder of many small files that people read as one, for example a change log with one file for each entry. Files in folders below it are pages of their own, as usual. When `[check]` keeps one of the files back, the page is published without it. A file that so far is only in a git worktree joins the page when it reaches the main folder. A joined page has no copy in a `[[folder]]`, because no single file stands behind it.
 
 Outline refuses to send webhooks to private addresses. If margin runs on the same machine as an Outline container, add the container's host gateway address to Outline's `ALLOWED_PRIVATE_IP_ADDRESSES` setting.
 
