@@ -47,6 +47,10 @@ cap_seconds = 900
 command = ["my-notifier", "{route}"]     # receives each batch as JSON on stdin; {text}, {repo} and {repo_path} are filled in
 fallback_route = "triage"                # optional: where a batch goes when the notifier refuses its route
 
+[check]
+command = ["claude-ops", "secret-lines"] # optional: a program that reads each text before it is published
+route = "triage"                         # optional: who is told when that program cannot run, default the fallback route
+
 [sync]
 walk_seconds = 900                       # how often `margin serve` looks for new files; 0 looks on every pass
 slow_walk_seconds = 5                    # a longer walk names its largest folders, once a day
@@ -59,6 +63,8 @@ route = "my-project"                     # passed to the notifier as {route}
 ```
 
 When `[notify]` has no command, margin prints each batch.
+
+`[check]` names a program that reads a file's text on standard input before margin sends it, for example one that looks for passwords and keys. Exit 0 publishes the file. Exit 3 keeps it back. margin then tells the file's route what the program printed, leaves the document as it was, and publishes every other file as always. Any other end means that nobody read the text. margin publishes the file, says so once to the check's route, and reads the file again as soon as the program answers. The program is started once for each new version of a file, so a pass in which nothing changed starts nothing.
 
 Outline refuses to send webhooks to private addresses. If margin runs on the same machine as an Outline container, add the container's host gateway address to Outline's `ALLOWED_PRIVATE_IP_ADDRESSES` setting.
 
