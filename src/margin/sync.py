@@ -115,6 +115,9 @@ def files(repo: Repo, counts: dict[str, int] | None = None) -> list[str]:
     folder of projects that is not a repository keeps each project, even though each has its own
     `.git`.
 
+    The files of a joined folder are one page, so they are given once, as that folder's README.md, whether it has one
+    or not (Syncer.text reads what stands behind it).
+
     `counts`, when given, receives how many files each walked folder holds (its own, not below it), so a
     slow walk can say where its time went (heaviest)."""
     import os
@@ -152,7 +155,7 @@ def files(repo: Repo, counts: dict[str, int] | None = None) -> list[str]:
             rel = base + name
             if _match(rel, repo.include) and not _match(rel, excludes):
                 out.append(rel)
-    return sorted(out)
+    return sorted({f"{repo.key(rel)}/README.md" if repo.join(rel) else rel for rel in out})
 
 
 def heaviest(counts: dict[str, int], n: int = 3) -> list[tuple[str, int]]:
@@ -289,6 +292,8 @@ class Syncer:
         self._sent: dict[str, tuple[str, str]] = {}
         #: the links of each page this syncer read that lead to no document, as written
         self.unpublished: dict[str, list[str]] = {}
+        #: the files of joined folders that the check keeps off their page, each said once
+        self.left_out: list[Result] = []
 
     # ---- the collection and the scratch draft
     @property
@@ -367,8 +372,7 @@ class Syncer:
         for name, path in ways:
             if path == "." or path.startswith(".."):
                 continue
-            parent, _, last = path.rpartition("/")
-            key = parent if parent and last.lower() == "readme.md" else path
+            key = next((r.key(path) for r in (self.repo, *self.repos) if r.name == name), path)
             if self.s.doc_id(name, key):
                 return name, key
         return None
@@ -404,8 +408,7 @@ class Syncer:
 
     def links_to_nothing(self, rel: str) -> str:
         """The links of a file just published that lead to no document, in words."""
-        parent, _, last = rel.rpartition("/")
-        return unpublished_words(self.unpublished.get(parent if parent and last.lower() == "readme.md" else rel) or [])
+        return unpublished_words(self.unpublished.get(self.repo.key(rel)) or [])
 
     def _unsaid(self, key: str) -> str:
         """The page's links that lead to no document, in words, once for each set of them; "" when that was said."""
@@ -434,19 +437,19 @@ class Syncer:
         what the file says; anything else means the link points at an older or different text.
         When Outline cannot be reached, the file at hand is "unreachable" and so is each file after it, which is
         not tried: every try waits for its own timeout, and the files before it still get their links."""
-        out = []
+        out, waits = [], set()
         with repo_lock(self.s, self.repo.name):
             if root is not None and Path(root).resolve() != self.repo.path.resolve():
                 for rel in rels:                          # linked from a worktree: pin them
-                    parent, name = rel.rpartition("/")[0], rel.rpartition("/")[2]
-                    self.pin(parent if parent and name.lower() == "readme.md" else rel,
-                             Path(root) / rel)
+                    if self._waits(rel, Path(root)):
+                        waits.add(rel)                    # one file of a joined page is no page of its own
+                    elif not self.repo.join(rel):
+                        self.pin(self.repo.key(rel), Path(root) / rel)
             wanted = set()
             for rel in rels:
                 parts = rel.split("/")
                 wanted.update("/".join(parts[:d]) for d in range(1, len(parts)))
-                parent, name = rel.rpartition("/")[0], rel.rpartition("/")[2]
-                wanted.add(parent if parent and name.lower() == "readme.md" else rel)
+                wanted.add(self.repo.key(rel))
             errors, down = {}, {}
             todo = [(key, src) for key, src in tree(files(self.repo)) if key in wanted]
             done = {key for key, _ in todo}
@@ -462,8 +465,7 @@ class Syncer:
                 except UNREACHABLE as e:
                     down[key] = unreachable(e)
             for rel in rels:
-                parent, name = rel.rpartition("/")[0], rel.rpartition("/")[2]
-                key = parent if parent and name.lower() == "readme.md" else rel
+                key = self.repo.key(rel)
                 row = self.s.doc(self.repo.name, key)
                 if key in down:
                     out.append((rel, None, "unreachable", down[key]))
@@ -478,6 +480,9 @@ class Syncer:
                     page = ("The document is as it was before: nothing was sent" if target is None else
                             standing(before, d["text"], target))
                     out.append((rel, d, "error", f"{errors[key]}. {page}") if key in errors else
+                               (rel, d, "held", self.held(rel)) if self.repo.join(rel) and self.held(rel) else
+                               (rel, d, "waiting", f"it is one part of the page of {key}, and it stands there as soon "
+                                                   "as it is in the main folder") if rel in waits else
                                (rel, d, row["status"] or "ok", row["detail"] or ""))
                 elif key in errors:
                     out.append((rel, None, "error", errors[key]))
@@ -487,6 +492,48 @@ class Syncer:
                 elif self.held(key) is not None:
                     out.append((rel, None, "held", self.held(key)))
         return out
+
+    def _waits(self, rel: str, root: Path) -> bool:
+        """Whether a file of a joined folder is in the worktree `root` and not, or not yet so, in the main folder."""
+        if not self.repo.join(rel):
+            return False
+        here, there = root / rel, self.repo.path / rel
+        return here.exists() and not (there.exists() and there.read_bytes() == here.read_bytes())
+
+    def text(self, src: str | None) -> str:
+        """What a page says: its file, or for a joined folder its README and then each other file, in the order of
+        their names. A file that the check keeps back is left out, and the others still go out (left_out)."""
+        if not src:
+            return ""
+        folder = self.repo.join(src)
+        if not folder:
+            return (self.repo.path / src).read_text(errors="replace")
+        parts = []
+        for rel in self.joined_files(folder):
+            text = (self.repo.path / rel).read_text(errors="replace")
+            kept = self._keep_back(rel, None, rel, text)
+            if kept is None:
+                parts.append(text.strip("\n"))
+            elif kept.action == "held":
+                self.left_out.append(kept)
+        text = "\n\n".join(parts) + "\n"
+        # the first line of a file is not the title of them all
+        return text if parts and self._has_readme(folder) and text.lstrip().startswith("# ") else \
+            f"# {PurePosixPath(folder).name}\n\n{text}"
+
+    def joined_files(self, folder: str) -> list[str]:
+        """The files that are the page of a joined folder, its README first."""
+        try:
+            names = [e.name for e in os.scandir(self.repo.path / folder) if e.is_file()]
+        except OSError:
+            return []
+        excludes = ALWAYS_EXCLUDE + self.repo.exclude
+        rels = (f"{folder}/{n}" for n in sorted(names, key=lambda n: (n.lower() != "readme.md", n)))
+        return [r for r in rels if _match(r, self.repo.include) and not _match(r, excludes)]
+
+    def _has_readme(self, folder: str) -> bool:
+        first = next(iter(self.joined_files(folder)), "")
+        return first.lower().endswith("/readme.md") and self.held(first) is None
 
     def _one_or_error(self, key: str, src) -> dict[str, str]:
         """Publish one document; {key: what Outline said} when Outline refuses it, so the files linked with it still
@@ -503,13 +550,13 @@ class Syncer:
         current text becomes the base, so the next pass sees only the file's change and patches it
         in. Anything a person did refuses it, because their edit or their comment's anchor would be
         lost; then ask them."""
-        parent, name = rel.rpartition("/")[0], rel.rpartition("/")[2]
-        key = parent if parent and name.lower() == "readme.md" else rel
+        key = self.repo.key(rel)
         with repo_lock(self.s, self.repo.name):
             row = self.s.doc(self.repo.name, key)
             if row is None:
                 return Result(key, "refused", "it was never published; margin link publishes it")
-            if root is not None and Path(root).resolve() != self.repo.path.resolve():
+            if (root is not None and Path(root).resolve() != self.repo.path.resolve()
+                    and not self.repo.join(rel)):
                 self.pin(key, Path(root) / rel)          # the worktree's version is the file
             if row["status"] in ("ok", None):
                 return Result(key, "refused", "there is no conflict: the document matches the file")
@@ -538,7 +585,7 @@ class Syncer:
             # replaced, the same reason an empty document is replaced (a replace drops comment
             # anchors, and here there are none).
             file = self.repo.path / self.source(key, src)
-            text = file.read_text(errors="replace")
+            text = self.text(self.source(key, src))
             title, body = split_title(text, PurePosixPath(key).name)
             where = self.leads(key, self.source(key, src), body)
             ident = text + images.digest(body, file.parent) + links.digest(where)
@@ -579,13 +626,13 @@ class Syncer:
         `undo` names parts of their edit the person agreed to undo (2026-10-13: a heading marker and
         a deleted phrase that were slips while reviewing on a phone). A line of their edit that
         contains one of them is not required in the file, so the file's version wins there."""
-        parent, name = rel.rpartition("/")[0], rel.rpartition("/")[2]
-        key = parent if parent and name.lower() == "readme.md" else rel
+        key = self.repo.key(rel)
         with repo_lock(self.s, self.repo.name):
             row = self.s.doc(self.repo.name, key)
             if row is None:
                 return Result(key, "refused", "it was never published; margin link publishes it")
-            if root is not None and Path(root).resolve() != self.repo.path.resolve():
+            if (root is not None and Path(root).resolve() != self.repo.path.resolve()
+                    and not self.repo.join(rel)):
                 self.pin(key, Path(root) / rel)          # the worktree's version is the file
             src = self.source(key, dict(tree(files(self.repo))).get(key))
             if src is None:
@@ -596,7 +643,7 @@ class Syncer:
                 return Result(key, "refused", "nobody edited the document in Outline since the "
                                               "last sync; margin link publishes the file")
             file = self.repo.path / src
-            title, body = split_title(file.read_text(errors="replace"), PurePosixPath(key).name)
+            title, body = split_title(self.text(src), PurePosixPath(key).name)
             plain = self.resolve(body, file.parent, row["doc_id"])
             target = self.canonical(links.swap(plain, self.leads(key, src, body).get))
             agreed = [u for u in undo if u.strip()]
@@ -663,11 +710,14 @@ class Syncer:
             f = self.repo.path / p
             if f.is_file():
                 rel = p
+            elif p in self.repo.joined:
+                rel = f"{p}/README.md" if self.joined_files(p) else None
             elif f.is_dir():
                 rel = next((f"{p}/{n}" for n in sorted(os.listdir(f)) if n.lower() == "readme.md"), None)
             else:
                 rel = None
-            if rel and _match(rel, self.repo.include) and not _match(rel, excludes):
+            if rel and (p in self.repo.joined
+                        or _match(rel, self.repo.include) and not _match(rel, excludes)):
                 out.add(rel)
         return sorted(out)
 
@@ -707,6 +757,7 @@ class Syncer:
                 results.append(self.one(key, None))
             except OutlineError as e:
                 results.append(Result(key, "error", str(e)))
+        results += self.left_out
         for row in self.s.names(self.repo.name):
             # a pass that did not walk knows only that a path is gone from the disk, not that a folder still
             # standing has no file margin publishes, so it leaves that to the walk
@@ -718,6 +769,8 @@ class Syncer:
         prefix = self._read_key("")
         for k in self.s.with_prefix(prefix):               # the check's answer about a file ends with the file
             path = k["k"][len(prefix):]
+            if self.repo.join(path) and (self.repo.path / path).exists():
+                continue                                   # one part of a joined page
             if path not in seen and (self.walk or not (self.repo.path / path).exists()):
                 self.s.db.execute("DELETE FROM kv WHERE k=?", (k["k"],))
         return results
@@ -868,7 +921,8 @@ class Syncer:
         src = self.source(key, src)
         name = PurePosixPath(key).name
         fallback = name[:-3] if name.lower().endswith(".md") else name
-        text = (self.repo.path / src).read_text(errors="replace") if src else ""
+        joined = key in self.repo.joined
+        text = self.text(src)
         title, body = split_title(text, fallback)
         title = clamp_title(title)
         base = (self.repo.path / src).parent if src else self.repo.path
@@ -881,11 +935,11 @@ class Syncer:
         if row is not None and row["text_len"] != size:
             self.s.set_text_len(self.repo.name, key, size)
         if size > MAX_TEXT:
-            return self._too_big(key, row, ident, size)
+            return self._too_big(key, row, ident, size, joined)
         if row is None or row["status"] == "too-big":     # under the limit again: published as usual
             self.s.db.execute("DELETE FROM kv WHERE k=?", (f"too-big:{self.repo.name}:{key}",))
 
-        kept = self._keep_back(key, row, src, text)
+        kept = None if joined else self._keep_back(key, row, src, text)      # a joined page asked for each file
         if kept:
             return kept
 
@@ -1040,10 +1094,10 @@ class Syncer:
         ⛔ They set the document to ok and clear its baseline first, and a file kept back is not sent after that, so its
         document read as ok while it had an older text, and no pass said so again. The whole text counts as new here,
         because with a cleared baseline every line of it is sent."""
-        if src is None:
-            return None
         self.asked = True
-        kept = self._keep_back(key, row, src, (self.repo.path / src).read_text(errors="replace"), whole=True)
+        if src is None or key in self.repo.joined:      # a joined page is sent without the files kept back
+            return None
+        kept = self._keep_back(key, row, src, self.text(src), whole=True)
         return kept and Result(key, "refused", f"the check keeps the file back. {kept.detail} Take the line out of the "
                                                "file, and margin link publishes it")
 
@@ -1089,17 +1143,20 @@ class Syncer:
             return None
         detail = f"{said} " + (
             "It is on the page already, because the file went out before the check read it." if shown else
-            "The document is as it was before." if row is not None else "No document was made.")
+            "The document is as it was before." if row is not None else
+            "The page of its folder is published without it." if self.repo.join(src) else "No document was made.")
         self.s.put(self._read_key(key), f"{version} held {detail}")
         if row is not None:
             self.s.mark(self.repo.name, key, "held", detail)
         return Result(key, "held", detail)
 
-    def _too_big(self, key: str, row, ident: str, size: int) -> Result:
+    def _too_big(self, key: str, row, ident: str, size: int, joined: bool = False) -> Result:
         """A file Outline would refuse for its length. Nothing is sent. The document (if there is one) keeps
         its older text and the status too-big, and the result says it once for each version of the file,
         then reads as unchanged, so a long-running sync does not repeat it every pass."""
-        detail = (f"the file is {size:,} characters, over Outline's limit of {MAX_TEXT:,}. Split it into "
+        detail = (f"the files of the folder are {size:,} characters together, over Outline's limit of {MAX_TEXT:,}. "
+                  "Move the oldest ones out of the folder" if joined else
+                  f"the file is {size:,} characters, over Outline's limit of {MAX_TEXT:,}. Split it into "
                   "smaller files, each under the limit")
         said = f"too-big:{self.repo.name}:{key}"
         first = self.s.get(said) != ident

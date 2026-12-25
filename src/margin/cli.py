@@ -328,6 +328,9 @@ def run(argv: list[str] | None = None) -> int:
                     nowhere = syncer.links_to_nothing(rel)
                     if nowhere:
                         print(f"  in {rel}, {nowhere}", file=sys.stderr)
+                elif d and status == "waiting":
+                    print(f"[{d['title']}]({doc_url(cfg.url, d)})")
+                    print(f"  {rel} is not on it yet: {detail}", file=sys.stderr)
                 elif d:
                     # The document exists but does not say what the file says. A link printed here
                     # read as "published" and a chat reported a section that never reached Outline.
