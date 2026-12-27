@@ -1,0 +1,1 @@
+A thread that somebody deleted in Outline counts as finished within the hour. Before, margin's list kept it open for ever, so it went on waiting for a person. Its words stay in the list, and a thread whose document does not answer is left alone.

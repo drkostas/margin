@@ -183,6 +183,9 @@ class Store:
     def has_comment(self, comment_id: str) -> bool:
         return self.db.execute("SELECT 1 FROM comment WHERE id=?", (comment_id,)).fetchone() is not None
 
+    def document_of(self, comment_id: str) -> str:
+        return self.db.execute("SELECT document_id FROM comment WHERE id=?", (comment_id,)).fetchone()["document_id"]
+
     def set_place(self, comment_id: str, before: str | None) -> None:
         """Where a comment's passage sits: the words before it in its paragraph ("" when it opens
         it), or None when the text has no mark for it any more (anchor_lost)."""
@@ -273,6 +276,12 @@ class Store:
 
     def unsent(self):
         return self.db.execute("SELECT * FROM outgoing WHERE done_at IS NULL ORDER BY at, rowid").fetchall()
+
+    def unsaid(self, comment_id: str) -> bool:
+        """Whether anything a person wrote about this comment in a folder, the comment itself included, has not
+        reached Outline yet."""
+        return self.db.execute("SELECT 1 FROM outgoing WHERE comment_id=? AND done_at IS NULL",
+                               (comment_id,)).fetchone() is not None
 
     def waits_to_say(self, comment_id: str) -> bool:
         """Whether a person finished or reopened a thread in a folder, and Outline does not know it yet. Until then

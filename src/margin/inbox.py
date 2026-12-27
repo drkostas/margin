@@ -316,16 +316,20 @@ class Inbox:
         thread resolved before margin kept that, or while this process was down, stayed open for ever. Every
         comment is read, one request for each hundred: Outline leaves updatedAt alone when a thread is
         resolved, so a list of the newest changes would miss it. The same reading finds the comments that were
-        there before margin's first look, which no poll goes back to."""
+        there before margin's first look, which no poll goes back to.
+
+        A thread somebody deleted in Outline is in no answer at all, so nothing would ever finish it and it would
+        wait for a person for ever. `_gone` finds those. Their words stay in margin's list."""
         now = time.time() if now is None else now
         if now - float(self.s.get("resolved-read:*") or 0) < self.RESOLVED_EVERY:
             return 0
-        held, n, old = self.s.resolved_marks(), 0, 0
+        held, n, old, seen = self.s.resolved_marks(), 0, 0, set()
         ids, mark = self.collections(), self.s.get("poll:*")
         where = {} if where is None else where
         try:
             for c in self.o.comments() if held or mark else ():
                 if c["id"] in held:
+                    seen.add(c["id"])
                     if c.get("resolvedAt") != held[c["id"]] and not self.s.waits_to_say(c["id"]):
                         self.s.set_resolved(c["id"], c.get("resolvedAt"))
                         n += 1
@@ -336,12 +340,41 @@ class Inbox:
         except OutlineError as e:
             log(f"margin: which threads are resolved was not read: {e}", err=True)
             return n                      # no mark, so the next poll tries again
+        gone = self._gone([i for i, at in held.items() if at is None and i not in seen])
+        for i in gone:
+            self.s.set_resolved(i, time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(now)))
         self.s.put("resolved-read:*", str(now))
+        if gone:
+            log(f"margin: {len(gone)} thread(s) were deleted in Outline, so they count as finished")
         if old:
             log(f"margin: {old} comment(s) from before margin's first look are in its list now, as already delivered")
         if n:
             log(f"margin: {n} thread(s) had been resolved or opened again, and margin's list did not say so")
         return n
+
+    def _gone(self, ids: list[str]) -> list[str]:
+        """The threads among `ids` that Outline does not have any more. Each is asked for by itself, and its document
+        has to answer. A document margin may not read at the moment hides its threads the same way, and those are
+        not gone. A thread that Outline was never told of is not asked for."""
+        out: list[str] = []
+        docs: dict[str, bool] = {}
+        for i in ids:
+            if self.s.unsaid(i):
+                continue
+            try:
+                self.o.comment(i)
+            except OutlineError as e:
+                if e.status != 404:
+                    continue
+                d = self.s.document_of(i)
+                if d not in docs:
+                    try:
+                        docs[d] = bool(self.o.document(d))
+                    except OutlineError:
+                        docs[d] = False
+                if docs[d]:
+                    out.append(i)
+        return out
 
     def _ours(self, document_id: str, ids: dict[str, str], where: dict[str, bool]) -> bool:
         """Whether a document is in one of margin's collections: a document margin published is, and any
