@@ -299,6 +299,40 @@ def test_a_resolve_whose_webhook_was_lost_is_known_within_the_hour(tmp_path):
     assert inbox.poll_resolved(now=10_000 + 3_600) == 0 and o.calls == [("comments", None)]
 
 
+def test_a_thread_deleted_in_outline_is_finished_and_its_words_stay(tmp_path):
+    inbox, s, o = two_collections(tmp_path)
+    rows = {i: note(i, d, "2026-01-02T00:00:00.000Z") for i, d in
+            (("c-there", "doc-a"), ("c-deleted", "doc-a"), ("c-hidden", "doc-b"), ("c-unsent", "doc-a"), ("c-late", "doc-a"))}
+    for c in rows.values():
+        inbox.record(dict(c), "webhook")
+    s.db.execute("INSERT INTO outgoing (id, kind, comment_id, document_id, folder, raw, at) "
+                 "VALUES ('f', 'new', 'c-unsent', 'doc-a', 'home', '{}', 0)")            # Outline was never told of it
+    o.comment_rows, was = [rows["c-there"]], o.document
+    asked = []
+
+    def comment(i):
+        asked.append(i)
+        if i == "c-late":                                                                # it is there, the list missed it
+            return rows[i]
+        raise OutlineError("comments.info", 404, "not_found", "Resource not found")
+
+    def document(d):
+        if d == "doc-b":                                                                 # margin may not read this page now
+            raise OutlineError("documents.info", 403, "authorization_error", "no")
+        return was(d)
+    o.comment, o.document = comment, document
+    assert inbox.poll_resolved(now=10_000) == 0
+    assert {i for i, at in s.resolved_marks().items() if at} == {"c-deleted"}
+    assert sorted(asked) == ["c-deleted", "c-hidden", "c-late"]
+    assert s.db.execute("SELECT text FROM comment WHERE id='c-deleted'").fetchone()[0] == "c-deleted"
+    asked.clear()
+    inbox.poll_resolved(now=20_000)
+    assert "c-deleted" not in asked                                                      # it is asked for once
+    o.comment_rows.append(rows["c-deleted"])                                             # somebody brought it back
+    inbox.poll_resolved(now=30_000)
+    assert s.resolved_marks()["c-deleted"] is None
+
+
 def test_a_look_at_resolved_threads_that_outline_refuses_is_tried_on_the_next_poll(tmp_path):
     inbox, s, o = two_collections(tmp_path)
     inbox.record(note("c-1", "doc-a", "2026-01-02T00:00:00.000Z"), "webhook")
