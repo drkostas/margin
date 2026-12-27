@@ -58,6 +58,9 @@ class FakeOutline:
                          "data": {"type": "doc", "content": [{"type": "text", "text": text}]}}
         return self.all[cid]
 
+    def document(self, doc_id):
+        return {"id": doc_id, "title": "The garden", "url": f"/doc/{doc_id}"}
+
     def comment(self, cid):
         self._up()
         if cid not in self.all:
@@ -172,6 +175,9 @@ def test_a_comment_is_in_the_list_on_the_page_and_in_outline_under_one_id(desk):
     assert desk.agent.all[cid]["createdById"] == PERSON and desk.agent.all[cid]["text"] == "Which kind?"
     # it is work for the chat that owns the page, and its way back from Outline makes no second one
     assert [(r["id"], r["route"]) for r in desk.store.pending()] == [(cid, "chat")]
+    rows = [dict(r) for r in desk.store.pending()]
+    assert ", written in the folder:" in desk.inbox.render("chat", rows)["text"]
+    assert "in the folder" not in desk.inbox.render("chat", [{**r, "via": "webhook"} for r in rows])["text"]
     assert desk.inbox.record(desk.agent.all[cid], "webhook") is False
     assert len(desk.store.pending()) == 1
 

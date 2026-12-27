@@ -1,0 +1,1 @@
+The message with new comments says which of them were written in the folder of a notes app, and the skill says what that means. `margin status` no longer counts a comment from before margin's first look as one that reached somebody.

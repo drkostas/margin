@@ -11,11 +11,11 @@ import time
 from margin.store import Store
 
 
-def _comment(s, cid, route, delivered_at):
+def _comment(s, cid, route, delivered_at, batch="b1"):
     s.db.execute(
-        "INSERT INTO comment(id, document_id, created_at, received_at, route, via, delivered_at) "
-        "VALUES (?,?,?,?,?,?,?)",
-        (cid, "doc1", "2026-11-30T17:41:00Z", time.time(), route, "webhook", delivered_at))
+        "INSERT INTO comment(id, document_id, created_at, received_at, route, via, delivered_at, batch_id) "
+        "VALUES (?,?,?,?,?,?,?,?)",
+        (cid, "doc1", "2026-11-30T17:41:00Z", time.time(), route, "webhook", delivered_at, delivered_at and batch))
 
 
 def test_a_waiting_count_of_zero_does_not_mean_nothing_arrived(tmp_path):
@@ -69,3 +69,12 @@ def test_the_reported_time_carries_its_zone(tmp_path):
     offset = shown[19:]
     assert len(offset) == 5 and offset[0] in "+-" and offset[1:].isdigit(), \
         f"the time must end in a signed four-digit offset, not a bare time of day: {shown!r}"
+
+
+def test_a_comment_that_was_only_put_on_the_list_reached_nobody(tmp_path):
+    """One from before margin's first look counts as delivered, so that nobody gets it, and no batch held it."""
+    s = Store(tmp_path / "m.db")
+    now = time.time()
+    _comment(s, "old", "one", now - 60, batch=None)
+    _comment(s, "real", "two", now - 60)
+    assert [(r["route"], r["n"]) for r in s.delivered_since(now - 3600)] == [("two", 1)]

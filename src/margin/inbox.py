@@ -440,7 +440,8 @@ class Inbox:
             for r in rs:
                 where = f'on "{r["anchor"]}"' if r["anchor"] else (
                     f"reply in thread {r['parent_id']}" if r["parent_id"] else "on the document")
-                lines.append(f"- [{r['id']}] {r['author']} {where}:\n  {r['text']}")
+                came = ", written in the folder" if r["via"] == "folder" else ""
+                lines.append(f"- [{r['id']}] {r['author']} {where}{came}:\n  {r['text']}")
                 items.append({**dict(r), "doc_title": title, "doc_url": url, "path": path})
             lines.append("")
         text = (f"{len(rows)} new comment(s) in Outline.\n\n" + "\n".join(lines) +

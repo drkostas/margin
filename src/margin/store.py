@@ -223,10 +223,12 @@ class Store:
         `pending` answers a different question, and the two were read as if they were the same one.
         It counts what is still queued, for anyone, so it is 0 both when nothing arrived and when
         everything already went out. A reader asking whether a chat was told something needs the
-        second case named, which is what this gives.
+        second case named, which is what this gives. A comment that margin only put on its list as already
+        delivered was in no batch, so it reached nobody and is left out.
         """
         return self.db.execute("SELECT route, COUNT(*) AS n, MAX(delivered_at) AS newest "
                                "FROM comment WHERE delivered_at IS NOT NULL AND delivered_at >= ? "
+                               "AND batch_id IS NOT NULL "
                                "AND route IS NOT NULL GROUP BY route ORDER BY newest DESC",
                                (since,)).fetchall()
 
