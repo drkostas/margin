@@ -138,6 +138,10 @@ The id is chosen in the notes app and stays the same everywhere, also in Outline
 - Outline re-parses a whole list or quote when a patch has to cross into the next block. Comments inside that block lose their attachment the same way. New content at the end of a document is appended and touches nothing.
 - Edits made in Outline are reported, not copied back to the file. That direction is planned.
 
+## Related projects
+
+- [claude-ops](https://github.com/drkostas/claude-ops) finds, starts and messages Claude Code chats, for people who run many of them on one machine.
+
 ## Licence
 
 MIT
